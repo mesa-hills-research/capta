@@ -1,4 +1,9 @@
-# Capta
+<h1>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/mesa-hills-research/capta/main/assets/readme-header-dark.svg">
+    <img src="https://raw.githubusercontent.com/mesa-hills-research/capta/main/assets/readme-header-light.svg" alt="Capta" width="293">
+  </picture>
+</h1>
 
 Capta records the microphone in pure Rust, with no dependencies. On Linux it speaks the
 PulseAudio native protocol over the sound server's socket, which PulseAudio and PipeWire both
@@ -6,6 +11,11 @@ serve, so building it needs no C library and no system package such as `libasoun
 Windows it records through WASAPI and on macOS through Core Audio, calling the system's own
 libraries directly. The system mixes the device down to mono and resamples it to the rate you
 ask for.
+
+<picture>
+  <source media="(prefers-reduced-motion: reduce)" srcset="https://raw.githubusercontent.com/mesa-hills-research/capta/main/docs/images/capta-demo.png">
+  <img src="https://raw.githubusercontent.com/mesa-hills-research/capta/main/docs/images/capta-demo.gif" alt="A terminal level meter records a spoken sentence through Capta, drawing bars for its loudness as it goes." width="830">
+</picture>
 
 ## Install
 
