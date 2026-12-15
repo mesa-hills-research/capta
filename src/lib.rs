@@ -1,10 +1,12 @@
 //! Microphone capture in pure Rust.
 //!
-//! Capta needs no C library and no system development package. On Linux it speaks the
-//! PulseAudio native protocol over its Unix socket, which both PulseAudio and PipeWire (through
-//! pipewire-pulse) serve. On Windows it records through WASAPI and on macOS through Core Audio,
-//! calling the system's own libraries. The system mixes the device's channels down and
-//! resamples to the rate asked for.
+//! Capta needs no C library or system development package. On Linux it uses the PulseAudio
+//! native protocol over a Unix socket. Both PulseAudio and PipeWire (through pipewire-pulse)
+//! support this protocol. Capta calls the system libraries directly on Windows (WASAPI) and
+//! macOS (Core Audio).
+//!
+//! The system mixes the input channels down to mono and resamples the audio to the requested
+//! rate. If Windows or macOS rejects that rate, Capta tries the device's own rate instead.
 //!
 //! ```no_run
 //! let options = capta::Options { sample_rate: 16_000, ..capta::Options::default() };
@@ -18,9 +20,9 @@
 //! # Ok::<(), capta::Error>(())
 //! ```
 //!
-//! Each capture runs on a thread of its own, which calls `on_audio` with mono `f32` samples
-//! and their rate. The callback should hand the samples on and return, since a callback
-//! that blocks for seconds makes the system drop audio.
+//! Each capture runs on its own thread. The thread calls `on_audio` with mono `f32` samples
+//! and their sample rate. Pass the samples on and return promptly. If the callback blocks for
+//! seconds, the system drops audio.
 
 #![cfg_attr(target_os = "linux", forbid(unsafe_code))]
 
@@ -59,38 +61,43 @@ use std::time::Duration;
 
 pub use error::{Error, ErrorKind};
 
-/// An input device the system offers.
+/// An available audio input device.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Device {
-    /// Names the device in [`Options::device`]. On Linux it's the sound server's source name,
-    /// such as `alsa_input.pci-0000_00_1f.3.analog-stereo`. On Windows it's `wasapi:` and the
-    /// endpoint's id, and on macOS `coreaudio:` and the device's UID.
+    /// The id to pass to [`Options::device`].
+    ///
+    /// - Linux uses the sound server's source name (for example
+    ///   `alsa_input.pci-0000_00_1f.3.analog-stereo`).
+    /// - Windows uses `wasapi:` followed by the endpoint id.
+    /// - macOS uses `coreaudio:` followed by the device UID.
     pub id: String,
-    /// What to show a person, such as "Built-in Audio Analog Stereo".
+    /// The display name (for example "Built-in Audio Analog Stereo").
     pub name: String,
     pub is_default: bool,
 }
 
-/// What to record, and how.
+/// Recording settings.
 #[derive(Clone, Debug)]
 pub struct Options {
-    /// The device's [`Device::id`], or `None` for the system's default. On Linux a capture of
-    /// the default follows it when the user picks another. On macOS and Windows it stays on
-    /// the device that was the default when it started.
+    /// The [`Device::id`] to record from or `None` for the system default. With `None`,
+    /// recording follows changes to the default device on Linux. On macOS and Windows it stays
+    /// on the device that was the default when recording started.
     pub device: Option<String>,
-    /// The rate to deliver, in Hz. On Linux the sound server delivers exactly this. On macOS
-    /// and Windows the device's own rate comes when the system can't convert to it, and
-    /// `on_audio` says which.
+    /// The requested sample rate in Hz. On Linux the sound server delivers this exact rate.
+    /// On macOS and Windows, Capta falls back to the device's own rate if the system can't
+    /// convert to the requested rate. `on_audio` receives the actual rate.
     pub sample_rate: u32,
-    /// How much audio each call of `on_audio` carries, from 1 ms to 1 s. On Linux it's about
-    /// this much, as the sound server packs it, and on macOS and Windows exactly this much.
+    /// The duration of audio per `on_audio` call (1 ms to 1 s). On Linux the duration is
+    /// approximate because the sound server sets the packet size. On macOS and Windows it's
+    /// exact.
     pub piece: Duration,
-    /// The name the sound server shows for the recording program, on Linux.
+    /// The program name displayed by the Linux sound server.
     pub app_name: String,
 }
 
 impl Default for Options {
-    /// The default device at 16 kHz, in pieces of 20 ms, named after the program.
+    /// Selects the default device at 16 kHz with 20 ms pieces and uses the program name for
+    /// `app_name`.
     fn default() -> Self {
         Options {
             device: None,
@@ -101,7 +108,7 @@ impl Default for Options {
     }
 }
 
-/// The running program's file name without its extension.
+/// Returns the running program's file name without its extension.
 pub(crate) fn program_name() -> String {
     std::env::current_exe()
         .ok()
@@ -109,26 +116,30 @@ pub(crate) fn program_name() -> String {
         .unwrap_or_else(|| "capta".into())
 }
 
-/// What takes the audio, mono samples and their rate.
+/// The callback that receives mono samples and their rate.
 pub(crate) type OnAudio = Box<dyn FnMut(&[f32], u32) + Send>;
-/// What hears that a running capture stopped, and why.
+/// The callback that receives the error that stopped a running capture.
 pub(crate) type OnError = Box<dyn FnOnce(Error) + Send>;
 
-/// The input devices, without the monitors of outputs. Blocks for a few round trips to the
-/// sound server and gives up after 3 s, so call it off a UI thread.
+/// Lists input devices except output monitors.
+///
+/// Call this off the UI thread. It blocks for a few round trips to the sound server and
+/// times out after 3 s.
 pub fn devices() -> Result<Vec<Device>, Error> {
     backend::devices()
 }
 
 /// Starts recording.
 ///
-/// It blocks until the recording runs or fails. That usually takes tens to hundreds of
-/// milliseconds, and it gives up 3 s after it starts. So call it off a UI thread and off an
-/// async runtime's workers.
+/// `open` blocks until recording starts or fails. This usually takes tens to hundreds of
+/// milliseconds. The timeout is 3 s. Keep this call off the UI thread and the worker threads
+/// of an async runtime.
 ///
-/// `on_audio` and `on_error` run on a thread of the capture's own. `on_error` runs at most
-/// once, when a running capture stops, and `on_audio` never runs after it. A capture fails as
-/// `Stalled` when no audio comes for 5 s, on Linux while the stream isn't suspended.
+/// Both callbacks run on the capture thread. If an error stops the recording, `on_error`
+/// runs at most once. `on_audio` never runs after it.
+///
+/// After 5 s without audio the capture fails with `Stalled`. On Linux the timeout doesn't
+/// apply while the stream is suspended.
 pub fn open(
     options: &Options,
     on_audio: impl FnMut(&[f32], u32) + Send + 'static,
@@ -154,12 +165,12 @@ pub fn open(
     })
 }
 
-/// A recording, until dropped.
+/// A handle to a recording. Dropping the handle stops the recording.
 ///
-/// Dropping it stops the recording and waits for a callback in progress, `on_audio` or
-/// `on_error`, to return, so none runs after the drop. So neither callback may wait for the
-/// thread that drops the capture. Dropping a capture from inside one of its own callbacks
-/// returns at once.
+/// If `on_audio` or `on_error` is running, the drop waits for it to return. Neither callback
+/// may wait for the thread dropping the handle. No callback runs after the drop returns.
+///
+/// If a callback drops its own capture, the drop returns immediately.
 pub struct Capture {
     device: Device,
     sample_rate: u32,
@@ -167,12 +178,12 @@ pub struct Capture {
 }
 
 impl Capture {
-    /// The device the recording started on.
+    /// Returns the device on which recording started.
     pub fn device(&self) -> &Device {
         &self.device
     }
 
-    /// The rate `on_audio` gets.
+    /// Returns the sample rate passed to `on_audio`.
     pub fn sample_rate(&self) -> u32 {
         self.sample_rate
     }
@@ -187,7 +198,6 @@ impl std::fmt::Debug for Capture {
     }
 }
 
-/// What a backend hands back from `open`.
 pub(crate) struct Opened {
     pub stream: backend::Stream,
     pub device: Device,

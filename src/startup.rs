@@ -1,19 +1,19 @@
-//! Startup work that may block where std can't time it out, run on a thread of its own by the
-//! rules in docs/how-it-works.md. A permit bounds how many such threads run at once, the
-//! deadline stops each phase, and one atomic step decides whether a result is handed over.
+//! Runs startup work on a separate thread when the standard library can't set a timeout on
+//! a blocking operation. Permits limit the number of concurrent startup threads. Each phase
+//! checks the deadline before it starts. One atomic operation decides whether the caller
+//! receives the result. See docs/how-it-works.md.
 
 use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, mpsc};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-/// How many startup threads may run at once in a process.
+/// The maximum number of concurrent startup threads per process.
 pub(crate) const MAX_STARTS: usize = 4;
 
-/// The process's permits for startup threads.
+/// The pool of startup permits shared by the process.
 pub(crate) static STARTS: Permits = Permits::new();
 
-/// The permits for startup threads.
 pub(crate) struct Permits {
     taken: AtomicUsize,
 }
@@ -25,7 +25,8 @@ impl Permits {
         }
     }
 
-    /// Takes a permit, waiting for one until `deadline` when all are taken.
+    /// Takes a permit. If all permits are in use, waits until one is available or `deadline`
+    /// passes.
     fn take(&'static self, deadline: Instant) -> Option<Permit> {
         loop {
             let taken = self.taken.load(Ordering::SeqCst);
@@ -43,7 +44,7 @@ impl Permits {
             if left.is_zero() {
                 return None;
             }
-            // Permits come back without a signal, so look again shortly.
+            // Releasing a permit doesn't signal waiters, so poll again shortly.
             std::thread::sleep(left.min(Duration::from_millis(2)));
         }
     }
@@ -54,7 +55,7 @@ impl Permits {
     }
 }
 
-/// One startup thread's right to run, given back when dropped, unwinding included.
+/// A permit for one startup thread. Dropping it returns it to the pool even during unwinding.
 struct Permit {
     permits: &'static Permits,
 }
@@ -65,19 +66,17 @@ impl Drop for Permit {
     }
 }
 
-/// Why a startup gave no result.
+/// The reason startup ended without a result.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Late {
-    /// The deadline passed first.
     Deadline,
-    /// Every permit stayed taken until the deadline, or no thread could start.
+    /// All permits stayed in use until the deadline or the thread couldn't start.
     Crowded,
-    /// The startup thread ended without a result, as by a panic.
+    /// The startup thread exited without sending a result. A panic can cause this.
     Failed,
 }
 
-/// A startup's outcome. It starts pending, and whichever of the startup thread and the waiting
-/// caller gets there first decides it, once.
+/// The first decision by the startup thread or the waiting caller is final.
 ///
 /// | From | To | By | When |
 /// |---|---|---|---|
@@ -85,9 +84,8 @@ pub(crate) enum Late {
 /// | pending | given up | the startup thread | it finishes at or after the deadline |
 /// | pending | given up | the caller | its wait times out, or the thread ends without a result |
 ///
-/// Handed over and given up are final. Each side acts on the outcome that holds after its
-/// attempt, its own or the other side's, and the caller waits for the result only once it's
-/// handed over.
+/// The caller waits past the deadline only for a result the thread has already committed
+/// to sending.
 struct Outcome(AtomicU8);
 
 const PENDING: u8 = 0;
@@ -95,8 +93,8 @@ const HANDED_OVER: u8 = 1;
 const GIVEN_UP: u8 = 2;
 
 impl Outcome {
-    /// Decides `to` if the outcome is still pending. Returns the final outcome, and whether
-    /// this call decided it.
+    /// Sets the outcome to `to` if it's still pending. Returns the final outcome and whether
+    /// this call set it.
     fn decide(&self, to: u8) -> (u8, bool) {
         match self
             .0
@@ -112,24 +110,25 @@ impl Outcome {
     }
 }
 
-/// The startup thread's side of a startup. Dropping it gives the permit back, so the thread
-/// keeps it until it has cleaned up whatever it didn't hand over.
+/// The startup thread's state. Dropping it releases the permit, so the thread keeps it until
+/// it has cleaned up any resources it couldn't hand over.
 pub(crate) struct Start<T> {
     deadline: Instant,
     outcome: Arc<Outcome>,
-    // Dropped before `result`, so a caller that sees the thread end sees the permit back.
+    // Drop the permit before `result` so it's back in the pool when the caller sees the
+    // channel close.
     _permit: Permit,
     result: mpsc::SyncSender<T>,
 }
 
 impl<T> Start<T> {
-    /// Whether the startup is over, so no further phase should begin.
+    /// Returns true if startup has ended and no further phase should begin.
     pub(crate) fn is_over(&self) -> bool {
         Instant::now() >= self.deadline || !self.outcome.is_pending()
     }
 
-    /// Hands `result` to the caller if the deadline hasn't passed and nothing was decided yet,
-    /// else gives it back for the startup thread to dispose of.
+    /// Sends `result` to the caller if the outcome is still pending and the deadline hasn't
+    /// passed. Otherwise returns `result` to the startup thread for cleanup.
     pub(crate) fn finish(&self, result: T) -> Result<(), T> {
         let to = if Instant::now() < self.deadline {
             HANDED_OVER
@@ -147,8 +146,10 @@ impl<T> Start<T> {
     }
 }
 
-/// Runs `work` on a startup thread named `name` and waits until `deadline` for the result it
-/// finishes with. Returns the result and the thread, which ends when `work` returns.
+/// Runs `work` on a startup thread named `name` and waits until `deadline` for the result.
+/// If the thread committed to sending it in time, the caller waits for delivery even past
+/// the deadline. Returns the result and a handle to the thread. The thread ends when `work`
+/// returns.
 pub(crate) fn run<T: Send + 'static>(
     name: &str,
     deadline: Instant,
@@ -175,18 +176,18 @@ pub(crate) fn run<T: Send + 'static>(
     let received = match results.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
         Ok(received) => Ok(received),
         Err(mpsc::RecvTimeoutError::Timeout) => match outcome.decide(GIVEN_UP) {
-            // Handed over before the deadline, and the value follows at once.
+            // The thread accepted the handover before the deadline. Wait for the value.
             (HANDED_OVER, _) => results.recv().map_err(|_| Late::Failed),
-            // Given up, by this call or by the thread, which disposes of its result itself.
+            // Either side gave up. The startup thread cleans up its result.
             _ => Err(Late::Deadline),
         },
         // The thread ended without sending a result.
         Err(mpsc::RecvTimeoutError::Disconnected) => match outcome.decide(GIVEN_UP) {
-            // It stopped for the deadline, or gave its result up.
+            // The thread reached the deadline or discarded its result.
             (GIVEN_UP, decided_here) if !decided_here || Instant::now() >= deadline => {
                 Err(Late::Deadline)
             }
-            // It panicked before the deadline, or between handing over and sending.
+            // The thread panicked before the deadline or between the decision and the send.
             _ => Err(Late::Failed),
         },
     };
@@ -307,8 +308,8 @@ mod tests {
     #[test]
     fn a_panic_gives_the_permit_back() {
         static PERMITS: Permits = Permits::new();
-        // A panic can take long to print, as when it captures a backtrace on Windows, and the
-        // caller learns of it as soon as the thread ends.
+        // Allow time to print the panic. Capturing a backtrace on Windows can be slow.
+        // The caller learns of the panic as soon as the thread exits.
         let deadline = Instant::now() + Duration::from_secs(30);
         let result = run("test", deadline, &PERMITS, |_: Start<()>| {
             panic!("a failing start")
@@ -358,8 +359,8 @@ mod tests {
     fn a_thread_that_gives_up_doesnt_make_the_caller_wait_for_its_cleanup() {
         static PERMITS: Permits = Permits::new();
         let mut waited = Vec::new();
-        // The cleanup is long next to the deadline, so a late timer, as on a busy macOS
-        // machine, doesn't pass for waiting.
+        // Make cleanup much slower than the timeout. A delayed timer on a busy macOS
+        // machine shouldn't look like a caller waiting for cleanup.
         for attempt in 0..12 {
             let deadline = Instant::now() + Duration::from_millis(10);
             let began = Instant::now();
@@ -368,7 +369,7 @@ mod tests {
                     std::hint::spin_loop();
                 }
                 assert_eq!(start.finish(()), Err(()));
-                // Stands in for a native stream that takes a while to drop.
+                // Simulate a native stream that takes a while to drop.
                 std::thread::sleep(Duration::from_millis(300));
                 drop(start);
             });
@@ -389,7 +390,7 @@ mod tests {
         static PERMITS: Permits = Permits::new();
         let deadline = Instant::now() + Duration::from_millis(30);
         let (value, thread) = run("test", deadline, &PERMITS, |start: Start<u8>| {
-            // A thread preempted between deciding the handover and sending.
+            // Simulate preemption between deciding to send the result and sending it.
             assert!(Instant::now() < start.deadline);
             assert_eq!(start.outcome.decide(HANDED_OVER), (HANDED_OVER, true));
             std::thread::sleep(Duration::from_millis(80));

@@ -1,4 +1,4 @@
-//! Where the sound server listens and which cookie to show it, in libpulse's order.
+//! Searches for sound server sockets and the login cookie in the same order as libpulse.
 
 use std::ffi::OsString;
 use std::io::Read;
@@ -6,15 +6,16 @@ use std::path::{Path, PathBuf};
 
 use crate::{Error, ErrorKind};
 
-/// The cookie's length in the protocol.
+/// The cookie length in bytes required by the protocol.
 pub const COOKIE_LENGTH: usize = 256;
 
-/// Reads the process's environment.
+/// A function that reads the process environment.
 pub type Env<'a> = &'a dyn Fn(&str) -> Option<OsString>;
 
-/// The sockets to try, in order. `$PULSE_SERVER` alone counts when it's set, as for libpulse.
-/// Its entries are separated by spaces, may start with `{machine id}`, and are `unix:PATH`,
-/// a bare absolute path, or a network address, which isn't supported.
+/// Returns the socket paths in connection order. Like libpulse, Capta uses only
+/// `$PULSE_SERVER` when it's nonempty. Entries are separated by spaces and may start with
+/// `{machine id}`. Capta accepts absolute paths with or without the `unix:` prefix. It skips
+/// network addresses and returns `Unsupported` if there are no local paths.
 pub fn candidates(env: Env<'_>, uid: Option<u32>) -> Result<Vec<PathBuf>, Error> {
     if let Some(servers) = env("PULSE_SERVER").filter(|value| !value.is_empty()) {
         let servers = servers.to_string_lossy().into_owned();
@@ -54,8 +55,9 @@ pub fn candidates(env: Env<'_>, uid: Option<u32>) -> Result<Vec<PathBuf>, Error>
     Ok(paths)
 }
 
-/// Why no server answered. PipeWire without pipewire-pulse gets a message of its own, since
-/// taking the device from under PipeWire would break every other program's audio.
+/// Returns an error explaining why no server answered. If PipeWire is running without
+/// pipewire-pulse, the message suggests installing it. Taking control of the device directly
+/// would interrupt audio in every other program using PipeWire.
 pub fn no_server(env: Env<'_>, uid: Option<u32>) -> Error {
     if let Some(servers) = env("PULSE_SERVER").filter(|value| !value.is_empty()) {
         return Error::new(
@@ -88,7 +90,7 @@ pub fn no_server(env: Env<'_>, uid: Option<u32>) -> Error {
     }
 }
 
-/// Where the cookie may be, in libpulse's order.
+/// Returns the possible cookie paths in libpulse's search order.
 pub fn cookie_paths(env: Env<'_>) -> Vec<PathBuf> {
     let home = env("HOME").map(PathBuf::from);
     let config = env("XDG_CONFIG_HOME")
@@ -105,10 +107,12 @@ pub fn cookie_paths(env: Env<'_>) -> Vec<PathBuf> {
     .collect()
 }
 
-/// The first regular file in `paths` that holds a whole cookie, else zeros. Only the cookie's
-/// bytes are read, and anything other than a regular file, such as a pipe, is passed over.
-/// pipewire-pulse checks only the length, and PulseAudio lets a client of its own user in by
-/// the socket's credentials.
+/// Reads a full cookie from the first regular file in `paths` that has one. Skips pipes and
+/// other nonregular files. Reads at most `COOKIE_LENGTH` bytes per file and returns zeros if
+/// it can't read a full cookie.
+///
+/// The pipewire-pulse server checks only the length. PulseAudio uses the socket credentials
+/// to admit clients running as the same user as the server.
 pub fn read_cookie(paths: &[PathBuf]) -> Vec<u8> {
     let read = |path: &PathBuf| -> Option<Vec<u8>> {
         if !std::fs::metadata(path).ok()?.is_file() {
@@ -128,7 +132,7 @@ pub fn read_cookie(paths: &[PathBuf]) -> Vec<u8> {
         .unwrap_or_else(|| vec![0; COOKIE_LENGTH])
 }
 
-/// This process's user id, from who owns its `/proc` entry.
+/// Returns the process's user id by looking up the owner of its `/proc` entry.
 pub fn uid() -> Option<u32> {
     use std::os::unix::fs::MetadataExt;
     std::fs::metadata("/proc/self").ok().map(|meta| meta.uid())

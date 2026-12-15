@@ -1,10 +1,12 @@
-//! Recording through WASAPI, on Windows.
+//! Recording through WASAPI on Windows.
 //!
-//! One thread per capture enters COM's multithreaded apartment, opens the endpoint in shared
-//! mode with a 2 s engine buffer, and reads the packets in it every few milliseconds. The engine
-//! converts the device's format to mono floats at the rate asked for. The `Capture` handle
-//! shares only a stop flag and a duplicate of an event's handle with that thread, and sets the
-//! event to end its wait.
+//! Each capture has one thread. It enters COM's multithreaded apartment and opens the
+//! endpoint in shared mode with a 2 s engine buffer. The engine converts the device's audio
+//! to mono floats at the requested rate. The thread reads packets from the buffer every few
+//! milliseconds.
+//!
+//! The `Capture` handle shares only a stop flag and a duplicate event handle with the thread.
+//! It signals the event to wake the thread.
 
 mod com;
 
@@ -24,15 +26,14 @@ use crate::native::{
 use crate::startup::{self, STARTS, Start};
 use crate::{Device, Error, ErrorKind, OnAudio, OnError, Opened, Options};
 
-/// What starts a device's id, as in Capta 0.1.
 const PREFIX: &str = "wasapi";
-/// How long the capture thread waits between looks at the engine's buffer, unless the
-/// `Capture` handle wakes it. The system's timer may make it longer.
+/// The interval between polls of the engine buffer. The `Capture` handle can wake the
+/// thread sooner. The system timer may delay it.
 const POLL: Duration = Duration::from_millis(5);
-/// The most frames an engine buffer may hold, 4 s at the highest rate, twice what Capta asks
-/// for.
+/// The maximum engine buffer size in frames. At the highest rate this allows twice the
+/// requested duration (4 s instead of 2 s).
 const MAX_BUFFER_FRAMES: u32 = 4 * MAX_RATE;
-/// The most bytes a packet may hold, a whole buffer of mono floats.
+/// The maximum packet size in bytes. One packet can hold a full buffer of mono floats.
 const MAX_PACKET_BYTES: usize = MAX_BUFFER_FRAMES as usize * 4;
 
 pub(crate) fn devices() -> Result<Vec<Device>, Error> {
@@ -66,8 +67,8 @@ fn list(apartment: &Apartment, is_over: &dyn Fn() -> bool) -> Result<Vec<Device>
     Ok(devices)
 }
 
-/// Calls `each` with each endpoint of `captures` until it returns false, while the startup is
-/// on, for `doing`. A list of more than [`MAX_DEVICES`] is refused.
+/// Calls `each` for each endpoint in `captures` until it returns false or startup ends.
+/// Rejects lists longer than [`MAX_DEVICES`]. Errors identify the operation as `doing`.
 fn each_capture<'a>(
     captures: &Captures<'a>,
     doing: &str,
@@ -82,7 +83,7 @@ fn each_capture<'a>(
         )
     })?;
     visit(count, is_over, |index| {
-        // The index is below the count, which fits a u32.
+        // The index fits in a u32 because it's below the u32 count.
         let endpoint = captures
             .get(index as u32)
             .map_err(|code| failure(code, doing))?;
@@ -90,7 +91,7 @@ fn each_capture<'a>(
     })
 }
 
-/// The endpoint as `devices` lists it, or none when its id can't be read.
+/// Returns the entry for this endpoint in `devices` or `None` if its id can't be read.
 fn describe(endpoint: &Endpoint<'_>, default: Option<&str>) -> Option<Device> {
     let id = endpoint.id().ok().flatten()?;
     Some(Device {
@@ -100,7 +101,6 @@ fn describe(endpoint: &Endpoint<'_>, default: Option<&str>) -> Option<Device> {
     })
 }
 
-/// A running capture's handle.
 pub(crate) struct Stream {
     stop: Arc<AtomicBool>,
     wake: Event,
@@ -111,7 +111,7 @@ impl Drop for Stream {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
         let _ = self.wake.set();
-        // From a callback, the capture thread ends by itself once the callback returns.
+        // If a callback drops its own capture, the thread exits when the callback returns.
         if let Some(thread) = self.thread.take()
             && thread.thread().id() != std::thread::current().id()
         {
@@ -120,7 +120,7 @@ impl Drop for Stream {
     }
 }
 
-/// What the capture thread hands over once the device runs.
+/// The startup result. On success the capture thread sends the device, rate, and event.
 type Handover = Result<(Device, u32, Event), Error>;
 
 pub(crate) fn open(
@@ -150,7 +150,7 @@ pub(crate) fn open(
     }
 }
 
-/// The capture thread's work, from opening the device to the end of the recording.
+/// Opens the device and runs the recording on the capture thread.
 fn record(
     options: &Options,
     start: Start<Handover>,
@@ -184,11 +184,11 @@ fn record(
     };
     let handover = Ok((client.device.clone(), client.rate, wake));
     if start.finish(handover).is_err() {
-        // Too late. Nothing has reached `on_audio`.
+        // Startup timed out before any audio reached `on_audio`.
         let _ = client.audio.stop();
         return;
     }
-    // The capture is handed over, so the permit goes back.
+    // Release the startup permit now that the capture has been handed over.
     drop(start);
     let result = client.run(stop, &mut on_audio, frames_in(client.rate, options.piece));
     let _ = client.audio.stop();
@@ -201,11 +201,10 @@ fn record(
     }
 }
 
-/// A started shared-mode stream and what reading it needs.
+/// A running shared-mode stream and the state needed to read it.
 struct Client<'a> {
     audio: AudioClient<'a>,
     capture: CaptureClient<'a>,
-    /// What the `Capture` handle sets to end a wait.
     event: Event,
     device: Device,
     rate: u32,
@@ -213,7 +212,7 @@ struct Client<'a> {
 }
 
 impl<'a> Client<'a> {
-    /// Opens the device and starts it. Each phase begins only while the startup is on.
+    /// Opens and starts the device. Checks that startup is still in progress before each phase.
     fn open<T>(
         apartment: &'a Apartment,
         options: &Options,
@@ -298,14 +297,14 @@ impl<'a> Client<'a> {
         })
     }
 
-    /// Hands audio to `on_audio` in pieces of `piece` frames until the capture stops, or
-    /// returns why it failed.
+    /// Passes `piece` frames at a time to `on_audio` until the capture stops. Returns an
+    /// error if recording fails.
     fn run(&self, stop: &AtomicBool, on_audio: &mut OnAudio, piece: usize) -> Result<(), Error> {
         let mut pieces = Pieces::new(piece);
         let mut audio_due = Instant::now() + STALL;
         let mut first = true;
         loop {
-            // Only the `Capture` handle sets the event, so this is a pause that it can end.
+            // Only the `Capture` handle signals the event to end the wait early.
             self.event
                 .wait(POLL)
                 .map_err(|error| io_failure(&error, "waiting for audio"))?;
@@ -325,7 +324,7 @@ impl<'a> Client<'a> {
                 first = false;
                 pieces.deliver(|piece| {
                     on_audio(piece, self.rate);
-                    // A slow callback doesn't count against the device.
+                    // Exclude time spent in the callback from the device timeout.
                     audio_due = Instant::now() + STALL;
                     !stop.load(Ordering::SeqCst)
                 });
@@ -340,8 +339,8 @@ impl<'a> Client<'a> {
     }
 }
 
-/// Adds a packet's samples to `pieces`. A gap before it ends the recording, except on the
-/// first packet after starting, whose flag the engine leaves undefined.
+/// Adds a packet's samples to `pieces`. A gap before the packet ends the recording. The
+/// engine leaves the gap flag undefined on the first packet, so Capta ignores it there.
 fn take_packet(packet: &com::Packet<'_>, first: bool, pieces: &mut Pieces) -> Result<(), Error> {
     let Some(bytes) = packet.bytes else {
         return Err(Error::new(
@@ -364,9 +363,9 @@ fn take_packet(packet: &com::Packet<'_>, first: bool, pieces: &mut Pieces) -> Re
     Ok(())
 }
 
-/// A client initialized for mono floats at `rate`, or at the engine's own rate when it can't
-/// convert to `rate`, with the rate it records at. Each attempt, and the question of the
-/// engine's rate, begins only while the startup is on.
+/// Initializes a client for mono floats at `rate`. If the engine can't convert to `rate`,
+/// retries at the engine's own rate. Checks that startup is still in progress before each
+/// attempt and before querying the engine's rate. Returns the client and its recording rate.
 fn initialize<'a>(
     endpoint: &Endpoint<'a>,
     rate: u32,
@@ -379,8 +378,7 @@ fn initialize<'a>(
             .map_err(Attempt::Failed)?;
         Ok(audio)
     };
-    // A client whose initialization failed is used no further, so the engine's rate comes
-    // from a new one.
+    // Don't reuse a client after initialization fails. Query the rate on a new client.
     let own_rate = || endpoint.activate_client()?.mix_rate();
     open_at_rate(
         rate,
@@ -399,7 +397,6 @@ fn is_format_refusal(code: Hresult) -> bool {
     matches!(code, com::AUDCLNT_E_UNSUPPORTED_FORMAT | com::E_INVALIDARG)
 }
 
-/// A failed call, as an error.
 fn failure(code: Hresult, doing: &str) -> Error {
     let (kind, reason) = match code {
         com::AUDCLNT_E_DEVICE_INVALIDATED
@@ -434,7 +431,8 @@ fn failure(code: Hresult, doing: &str) -> Error {
     Error::new(kind, format!("{doing} failed ({reason})"))
 }
 
-/// A failed call while recording. A device or service that went away disconnects the capture.
+/// Converts a recording failure to an error. Losing the device or service during recording
+/// counts as a disconnection.
 fn recording(code: Hresult) -> Error {
     let error = failure(code, "recording");
     match error.kind() {

@@ -1,9 +1,11 @@
-//! Recording through Core Audio, on macOS.
+//! Recording through Core Audio on macOS.
 //!
-//! One thread per capture makes an Audio Queue that records the device as mono floats at the
-//! rate asked for, converting the device's format and rate itself. The queue's callback, on a
-//! thread of Audio Toolbox's own, copies each buffer into a ring that the capture thread reads.
-//! The `Capture` handle shares only a stop flag and the capture thread's handle, to wake it.
+//! Each capture has one thread that creates an Audio Queue. The queue converts the device's
+//! audio to mono floats at the requested sample rate. The callback runs on an Audio Toolbox
+//! thread and copies each buffer into a ring for the capture thread to read.
+//!
+//! `Capture` shares only a stop flag and a handle to the capture thread. It uses the handle
+//! to wake the thread.
 
 mod ffi;
 
@@ -21,15 +23,14 @@ use crate::native::{
 use crate::startup::{self, STARTS, Start};
 use crate::{Device, Error, ErrorKind, OnAudio, OnError, Opened, Options};
 
-/// What starts a device's id, as in Capta 0.1.
 const PREFIX: &str = "coreaudio";
-/// How much audio the queue's buffers hold together, and the ring the callback fills, 2 s as
-/// the Linux server's buffer.
+/// The target duration for the queue buffers combined. The callback's ring holds that much
+/// audio plus one queue buffer.
 const QUEUED: Duration = Duration::from_secs(2);
-/// How often the capture thread looks for audio. The callback doesn't wake it, so that it calls
-/// nothing that might block.
+/// The interval between polls for audio. The callback doesn't wake the capture thread
+/// because the wakeup could block.
 const POLL: Duration = Duration::from_millis(5);
-/// How often the capture thread checks that the device is still there.
+/// The interval between checks that the device is still present.
 const CHECK: Duration = Duration::from_millis(250);
 
 pub(crate) fn devices() -> Result<Vec<Device>, Error> {
@@ -58,7 +59,7 @@ fn list(is_over: &dyn Fn() -> bool) -> Result<Vec<Device>, Error> {
     Ok(devices)
 }
 
-/// The UID of a device with input, or none for one without input or whose UID can't be read.
+/// Returns the device UID or `None` if the device has no input or the UID can't be read.
 fn input_uid(object: AudioObjectId) -> Option<String> {
     if !ffi::has_input(object).ok()? {
         return None;
@@ -66,7 +67,7 @@ fn input_uid(object: AudioObjectId) -> Option<String> {
     ffi::uid(object).ok()
 }
 
-/// A device with input as `devices` lists it.
+/// Returns the entry for this input device in `devices`.
 fn describe(object: AudioObjectId, uid: String, default: Option<AudioObjectId>) -> Device {
     Device {
         id: format!("{PREFIX}:{uid}"),
@@ -75,7 +76,6 @@ fn describe(object: AudioObjectId, uid: String, default: Option<AudioObjectId>) 
     }
 }
 
-/// A running capture's handle.
 pub(crate) struct Stream {
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
@@ -84,7 +84,7 @@ pub(crate) struct Stream {
 impl Drop for Stream {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
-        // From a callback, the capture thread ends by itself once the callback returns.
+        // If a callback drops its own capture, the thread exits when the callback returns.
         if let Some(thread) = self.thread.take()
             && thread.thread().id() != std::thread::current().id()
         {
@@ -94,7 +94,7 @@ impl Drop for Stream {
     }
 }
 
-/// What the capture thread hands over once the device runs.
+/// The startup result. On success the capture thread sends the device and sample rate.
 type Handover = Result<(Device, u32), Error>;
 
 pub(crate) fn open(
@@ -123,7 +123,7 @@ pub(crate) fn open(
     }
 }
 
-/// The capture thread's work, from opening the device to the end of the recording.
+/// Opens the device and runs the recording on the capture thread.
 fn record(
     options: &Options,
     start: Start<Handover>,
@@ -140,10 +140,11 @@ fn record(
     };
     let handover = Ok((recorder.device.clone(), recorder.rate));
     if start.finish(handover).is_err() {
-        // Too late. Nothing has read the ring, so dropping the queue calls nothing.
+        // Startup timed out before the capture thread read the ring. Drop the queue without
+        // calling `on_audio` or `on_error`.
         return;
     }
-    // The capture is handed over, so the permit goes back.
+    // Release the startup permit now that the capture has been handed over.
     drop(start);
     let result = recorder.run(stop, &mut on_audio, frames_in(recorder.rate, options.piece));
     drop(recorder);
@@ -154,7 +155,7 @@ fn record(
     }
 }
 
-/// A started queue and the device it records.
+/// A running queue and the device it records from.
 struct Recorder {
     queue: Queue,
     object: AudioObjectId,
@@ -163,7 +164,7 @@ struct Recorder {
 }
 
 impl Recorder {
-    /// Opens the device and starts it. Each phase begins only while the startup is on.
+    /// Opens and starts the device. Checks that startup is still in progress before each phase.
     fn open<T>(options: &Options, start: &Start<T>) -> Result<Recorder, Error> {
         let failed = |failed| failure(failed, "opening the device");
         let is_over = || start.is_over();
@@ -181,7 +182,7 @@ impl Recorder {
                 let objects = ffi::devices().map_err(failed)?;
                 let mut found = None;
                 visit(objects.len(), &is_over, |index| {
-                    // The UID is compared exactly, and the prefix in any case.
+                    // Match the UID exactly but ignore case in the prefix.
                     let uid =
                         input_uid(objects[index]).filter(|uid| names_device(wanted, PREFIX, uid));
                     let named = uid.is_some();
@@ -208,7 +209,7 @@ impl Recorder {
             Ok(queue)
         };
         let refuses_rate = |failed: &Failure| matches!(failed, Failure::Status(status) if is_format_refusal(*status));
-        // A rate that isn't a whole number of Hz in range becomes 0, which isn't tried.
+        // Round to the nearest Hz. Return 0 for an out-of-range result so Capta skips it.
         let own_rate = || {
             ffi::nominal_rate(object).map(|own| {
                 let own = own.round();
@@ -238,8 +239,8 @@ impl Recorder {
         })
     }
 
-    /// Hands audio to `on_audio` in pieces of `piece` frames until the capture stops, or
-    /// returns why it failed.
+    /// Passes `piece` frames at a time to `on_audio` until the capture stops. Returns an
+    /// error if recording fails.
     fn run(&self, stop: &AtomicBool, on_audio: &mut OnAudio, piece: usize) -> Result<(), Error> {
         let mut pieces = Pieces::new(piece);
         let mut samples = Vec::new();
@@ -257,7 +258,7 @@ impl Recorder {
             pieces.extend(samples.drain(..));
             pieces.deliver(|piece| {
                 on_audio(piece, self.rate);
-                // A slow callback doesn't count against the device.
+                // Exclude time spent in the callback from the device timeout.
                 audio_due = Instant::now() + STALL;
                 !stop.load(Ordering::SeqCst)
             });
@@ -297,8 +298,8 @@ impl Recorder {
     }
 }
 
-/// Makes a queue that records the device with `uid` at `rate`, and gives it buffers of about
-/// `piece` each, enough for [`QUEUED`].
+/// Creates a queue to record from device `uid` at `rate`. Each buffer lasts about `piece`.
+/// The buffers together cover the duration specified by [`QUEUED`].
 fn prepare_queue(uid: &CfString, rate: u32, piece: Duration) -> Result<Queue, Failure> {
     let buffer = piece.clamp(Duration::from_millis(10), Duration::from_millis(100));
     let frames = frames_in(rate, buffer);
@@ -308,7 +309,7 @@ fn prepare_queue(uid: &CfString, rate: u32, piece: Duration) -> Result<Queue, Fa
         .ok_or(Failure::Malformed("a buffer too large"))?;
     let count = QUEUED.as_nanos().div_ceil(buffer.as_nanos()).clamp(3, 200) as usize;
     let capacity = frames_in(rate, QUEUED).saturating_add(frames);
-    // Start times may drift by a millisecond from where the last buffer ended.
+    // Allow the start time to drift up to 1 ms plus one frame from the previous buffer's end.
     let tolerance = f64::from(rate) / 1000.0 + 1.0;
     let queue = Queue::new_input(rate, capacity, tolerance)?;
     queue.set_device(uid)?;
@@ -316,7 +317,8 @@ fn prepare_queue(uid: &CfString, rate: u32, piece: Duration) -> Result<Queue, Fa
     Ok(queue)
 }
 
-/// A status that refuses the format, as for a rate the system can't convert to.
+/// Checks whether the status indicates a format rejection. The system can reject a format
+/// if it can't convert to the requested rate.
 fn is_format_refusal(status: OsStatus) -> bool {
     const PARAM_ERROR: OsStatus = -50;
     const QUEUE_INVALID_PARAMETER: OsStatus = -66682;
@@ -330,7 +332,6 @@ const fn four_char(code: &[u8; 4]) -> OsStatus {
     i32::from_be_bytes(*code)
 }
 
-/// A failed call, as an error.
 fn failure(failed: Failure, doing: &str) -> Error {
     let status = match failed {
         Failure::Status(status) => status,
@@ -370,7 +371,8 @@ fn failure(failed: Failure, doing: &str) -> Error {
     Error::new(kind, format!("{doing} failed ({reason})"))
 }
 
-/// A failed call while recording. A device or system that went away disconnects the capture.
+/// Converts a recording failure to an error. Losing the device or audio system during
+/// recording counts as a disconnection.
 fn recording(failed: Failure) -> Error {
     let error = failure(failed, "recording");
     match error.kind() {
@@ -381,7 +383,8 @@ fn recording(failed: Failure) -> Error {
     }
 }
 
-/// A status as its four characters when they're printable, else as a number.
+/// Formats a status as a four-character code if all four characters are printable. Otherwise
+/// returns the number as a string.
 fn describe_status(status: OsStatus) -> String {
     let bytes = status.to_be_bytes();
     if bytes

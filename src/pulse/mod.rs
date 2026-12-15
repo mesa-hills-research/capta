@@ -1,8 +1,8 @@
-//! A client of the PulseAudio native protocol, for recording only. PulseAudio serves the
-//! protocol, and so does PipeWire through pipewire-pulse.
+//! A recording-only client for the PulseAudio native protocol. Both PulseAudio and PipeWire
+//! (through pipewire-pulse) support this protocol.
 //!
-//! One thread per capture owns the connection. The handle shares only a stop flag and a clone
-//! of the socket with it, and shutting the socket down wakes the thread's blocking read.
+//! Each capture has one thread that owns the connection. The handle shares only a stop flag
+//! and a cloned socket with the thread. Shutting down the socket wakes a blocked read.
 
 mod discovery;
 mod tagstruct;
@@ -22,19 +22,19 @@ use crate::startup::{self, Late, STARTS, Start};
 use crate::{Device, Error, ErrorKind, OnAudio, OnError, Opened, Options};
 use tagstruct::{Malformed, Reader, SampleSpec, Writer};
 
-/// The protocol version this client speaks, PulseAudio 15's and pipewire-pulse's.
+/// Capta's protocol version. It matches the version used by PulseAudio 15 and pipewire-pulse.
 const VERSION: u32 = 35;
-/// The oldest version this client accepts. Every field it reads or writes is in it, so only
-/// fields added later need a check of the version.
+/// The oldest supported protocol version. It includes every field the client needs to read
+/// or write. Only fields added later require a version check.
 const MIN_VERSION: u32 = 22;
 
-/// The channel of control packets. Audio comes on the stream's own channel.
+/// The channel for control packets. Audio arrives on the stream's own channel.
 const CONTROL: u32 = u32::MAX;
-/// The index that means none.
+/// The sentinel for a missing index.
 const NO_INDEX: u32 = u32::MAX;
-/// A packet's header holds its length, channel, a 64-bit offset and flags.
+/// The packet header size in bytes. It holds the length, channel, 64-bit offset, and flags.
 const HEADER: usize = 20;
-/// The longest packet accepted, the servers' own limit.
+/// The maximum packet body size. Capta uses the same limit as the servers.
 const MAX_PACKET: usize = 16 << 20;
 
 const FLOAT32LE: u8 = 5;
@@ -56,12 +56,12 @@ mod command {
     pub const RECORD_STREAM_MOVED: u32 = 79;
 }
 
-/// How long to wait for the sound server.
+/// Timeouts for sound server operations.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Timeouts {
-    /// For the whole of opening or listing, from the connection to the last reply.
+    /// The timeout for opening or listing. It covers connection setup through the last reply.
     pub open: Duration,
-    /// For audio while recording, unless the server suspended the stream.
+    /// The timeout for audio during recording. It pauses while the stream is suspended.
     pub stall: Duration,
 }
 
@@ -74,7 +74,7 @@ impl Default for Timeouts {
     }
 }
 
-/// Where the sound server may listen, and where its cookie may be.
+/// Candidate paths for the sound server socket and cookie.
 pub(crate) struct Server {
     pub paths: Vec<PathBuf>,
     pub cookies: Vec<PathBuf>,
@@ -82,7 +82,7 @@ pub(crate) struct Server {
 }
 
 impl Server {
-    /// Reads only the environment and `/proc`. The files wait for the startup thread.
+    /// Reads only the environment and `/proc`. The startup thread reads the cookie files.
     fn from_env() -> Result<Server, Error> {
         let env = |name: &str| std::env::var_os(name);
         Ok(Server {
@@ -158,7 +158,7 @@ fn open_with(
             })
             .channel_map(&[POSITION_MONO])
             .u32(NO_INDEX)
-            // No name records from the default and follows it when the user picks another.
+            // Omitting the name selects the default source and follows changes to it.
             .string(options.device.as_deref())
             .u32(bytes_for(Duration::from_secs(2))) // the server's buffer
             .bool(false) // start corked
@@ -226,7 +226,7 @@ fn open_with(
     })
 }
 
-/// What the server says about the stream it created.
+/// The server's description of the new stream.
 struct CreatedStream {
     channel: u32,
     source_index: u32,
@@ -235,7 +235,7 @@ struct CreatedStream {
 }
 
 impl CreatedStream {
-    /// Reads the reply, and refuses a stream other than the one asked for.
+    /// Reads the reply and rejects a stream that doesn't match the request.
     fn read(reply: &[u8], rate: u32) -> Result<CreatedStream, Error> {
         let mut reader = Reader::new(reply);
         let channel = reader.u32()?;
@@ -280,7 +280,6 @@ impl CreatedStream {
     }
 }
 
-/// A running capture's handle.
 pub(crate) struct Stream {
     stop: Arc<AtomicBool>,
     socket: UnixStream,
@@ -291,7 +290,7 @@ impl Drop for Stream {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
         let _ = self.socket.shutdown(Shutdown::Both);
-        // From a callback, the capture thread ends by itself once the callback returns.
+        // If a callback drops its own capture, the thread exits when the callback returns.
         if let Some(thread) = self.thread.take()
             && thread.thread().id() != std::thread::current().id()
         {
@@ -300,7 +299,7 @@ impl Drop for Stream {
     }
 }
 
-/// What the capture thread owns.
+/// The recording state owned by the capture thread.
 struct Recording {
     connection: Connection,
     channel: u32,
@@ -319,9 +318,9 @@ impl Recording {
         }
     }
 
-    /// Hands audio to `on_audio` until the capture stops, or returns why it failed. Only
-    /// decoded samples count as progress, and the stall allowance waits while the server has
-    /// the stream suspended.
+    /// Passes audio to `on_audio` until the capture stops. Returns an error if recording fails.
+    /// Only decoded samples count as progress. The stall timer stops while the stream is
+    /// suspended.
     fn receive(&mut self) -> Result<(), Error> {
         let stall = self.connection.timeouts.stall;
         let mut samples = Vec::new();
@@ -344,7 +343,7 @@ impl Recording {
                     if !samples.is_empty() {
                         (self.on_audio)(&samples, self.rate);
                         samples.clear();
-                        // A slow callback doesn't count against the server.
+                        // Exclude time spent in the callback from the server timeout.
                         audio_due = Instant::now() + stall;
                     }
                 }
@@ -356,7 +355,7 @@ impl Recording {
                         audio_due = Instant::now() + stall;
                     }
                 }
-                // Audio of a stream this client didn't open.
+                // Ignore audio from streams this client didn't open.
                 Some(_) => {}
             }
             if !self.suspended && Instant::now() >= audio_due {
@@ -372,8 +371,8 @@ impl Recording {
     }
 }
 
-/// Appends the little-endian floats in `bytes` to `samples`. A sample cut between two packets
-/// waits in `partial` for the rest.
+/// Appends the little-endian floats in `bytes` to `samples`. If a sample spans two packets,
+/// stores the first part in `partial` until the rest arrives.
 fn decode(mut bytes: &[u8], partial: &mut Vec<u8>, samples: &mut Vec<f32>) {
     if !partial.is_empty() {
         let taken = bytes.len().min(4 - partial.len());
@@ -389,8 +388,8 @@ fn decode(mut bytes: &[u8], partial: &mut Vec<u8>, samples: &mut Vec<f32>) {
     samples.extend(whole.iter().map(|&sample| f32::from_le_bytes(sample)));
 }
 
-/// Reads an event of the stream on `channel`. Returns whether the server suspended the stream
-/// when the event says, and an error when it ended the stream.
+/// Reads an event for the stream on `channel`. Returns the suspension state if the event
+/// includes it or an error if the server ended the stream.
 fn event(body: &[u8], channel: u32) -> Result<Option<bool>, Error> {
     let mut reader = Reader::new(body);
     let command = reader.u32()?;
@@ -424,12 +423,12 @@ fn event(body: &[u8], channel: u32) -> Result<Option<bool>, Error> {
     }
 }
 
-/// A source as the server describes it, with the fields this client needs.
+/// The fields Capta needs from the server's source description.
 struct Source {
     index: u32,
     name: String,
     description: Option<String>,
-    /// The sink a monitor source records, else [`NO_INDEX`].
+    /// The index of the monitored sink or [`NO_INDEX`] for other sources.
     monitor_of: u32,
 }
 
@@ -440,14 +439,14 @@ impl Source {
             .string()?
             .ok_or_else(|| Malformed("a source has no name".into()))?;
         let description = reader.string()?;
-        // The sample spec, channel map, owning module, volume and mute.
+        // The sample spec, channel map, owning module, volume, and mute.
         reader.skip_n(5)?;
         let monitor_of = reader.u32()?;
         // The monitored sink's name, the latency, driver, flags, properties, configured
-        // latency, base volume, state, volume steps and card.
+        // latency, base volume, state, volume steps, and card.
         reader.skip_n(10)?;
-        // Each port's name, description and priority, then its availability from version 24,
-        // and its availability group and type from version 34.
+        // Each port has a name, description, and priority. Version 24 added availability.
+        // Version 34 added the availability group and type.
         let port_fields = 3 + usize::from(version >= 24) + 2 * usize::from(version >= 34);
         for _ in 0..reader.u32()? {
             reader.skip_n(port_fields)?;
@@ -472,7 +471,7 @@ impl Source {
     }
 }
 
-/// A packet as it came from the server, in the subset this client reads.
+/// The fields Capta reads from an incoming packet.
 struct Packet<'a> {
     channel: u32,
     body: &'a [u8],
@@ -481,23 +480,24 @@ struct Packet<'a> {
 /// A connection after the handshake.
 struct Connection {
     socket: UnixStream,
-    /// Bytes read from the socket, the unread ones from `start` to `end`.
+    /// Bytes read from the socket. The range `start..end` holds unread data.
     buffer: Vec<u8>,
     start: usize,
     end: usize,
     version: u32,
     next_sequence: u32,
     timeouts: Timeouts,
-    /// When opening or listing must be done.
+    /// The deadline for opening or listing.
     deadline: Instant,
 }
 
-/// What the startup thread hands over, a connected socket and the cookie to show.
+/// The connected socket and login cookie returned by the startup thread on success.
 type Connected = Result<(UnixStream, Vec<u8>), Error>;
 
 impl Connection {
-    /// Connects to the first server that answers and logs in, by `deadline`. Reading the
-    /// cookie and connecting run on a startup thread, since std can time out neither.
+    /// Connects to the first server that answers and logs in by `deadline`. The startup thread
+    /// reads the cookie and connects because the standard library has no timeout for either
+    /// operation.
     fn connect(server: &Server, app_name: &str, deadline: Instant) -> Result<Connection, Error> {
         let paths = server.paths.clone();
         let cookies = server.cookies.clone();
@@ -512,7 +512,7 @@ impl Connection {
                     return;
                 }
                 match UnixStream::connect(path) {
-                    // A socket that comes too late comes back here and closes.
+                    // If the connection is late, `finish` returns the socket to close here.
                     Ok(socket) => {
                         let _ = start.finish(Ok((socket, cookie)));
                         return;
@@ -581,7 +581,7 @@ impl Connection {
             deadline,
         };
         let reply = connection.request(command::AUTH, "the login", |w| {
-            // The version, with the flags for shared memory and memfd left clear.
+            // Send the version without setting the shared memory or memfd flags.
             w.u32(VERSION).arbitrary(cookie);
         })?;
         // The server's flags take the top bits.
@@ -605,7 +605,7 @@ impl Connection {
         Ok(connection)
     }
 
-    /// The name of the server's default source, if it has one.
+    /// Returns the name of the server's default source if it has one.
     fn default_source(&mut self) -> Result<Option<String>, Error> {
         let reply = self.request(
             command::GET_SERVER_INFO,
@@ -613,7 +613,7 @@ impl Connection {
             |_| {},
         )?;
         let mut reader = Reader::new(&reply);
-        // The server's name, version, user and host, its sample spec and default sink.
+        // Skip the server name, version, user, host, sample spec, and default sink.
         reader.skip_n(6)?;
         Ok(reader.string()?)
     }
@@ -633,8 +633,8 @@ impl Connection {
         Ok(Source::read(&mut Reader::new(&reply), self.version)?)
     }
 
-    /// Sends a command and waits for its reply, which it returns without the header. Events
-    /// that come first are passed over. Both must be done by the connection's deadline.
+    /// Sends a command and returns the reply without its header. Skips events that arrive
+    /// before the reply. The same connection deadline applies to the send and the reply.
     fn request(
         &mut self,
         command: u32,
@@ -679,8 +679,8 @@ impl Connection {
         }
     }
 
-    /// Writes a whole packet by the connection's deadline. A small one goes in one write, so
-    /// a server that reads credentials gets them with it.
+    /// Writes the entire packet by the connection deadline. Sends small packets in one write
+    /// so a server that reads credentials receives them with the packet.
     fn send(&mut self, mut bytes: &[u8], what: &str) -> Result<(), Error> {
         while !bytes.is_empty() {
             let remaining = self.deadline.saturating_duration_since(Instant::now());
@@ -716,9 +716,9 @@ impl Connection {
         )
     }
 
-    /// The next packet, or `None` once `deadline` has passed, even when one is buffered. A
-    /// packet the deadline cuts stays buffered for the next call. Each header is checked as
-    /// soon as it's read.
+    /// Reads the next packet and checks its header as soon as it's available. Returns `None`
+    /// if `deadline` has passed even when a packet is buffered. Keeps any partial packet in
+    /// the buffer for the next call.
     fn read_packet(&mut self, deadline: Instant) -> Result<Option<Packet<'_>>, Error> {
         if Instant::now() >= deadline {
             return Ok(None);
@@ -780,9 +780,9 @@ impl Connection {
     }
 }
 
-/// Checks a packet's header against the subset this client reads, and returns the length of
-/// the body. Every packet has a body and no flags, since shared memory isn't offered and the
-/// only seek a record stream uses is none, so audio also has no offset.
+/// Checks the packet header and returns the body length. Capta requires a nonempty body.
+/// It doesn't offer shared memory and recording streams don't seek, so every packet must
+/// have zero flags. Audio packets must also have zero offset.
 fn check_header(header: &[u8]) -> Result<usize, Error> {
     let length = be_u32(header) as usize;
     let channel = be_u32(&header[4..]);
@@ -829,7 +829,7 @@ fn io_failure(error: io::Error, doing: &str) -> Error {
     }
 }
 
-/// An error the server answered with, by libpulse's names for its codes.
+/// Converts a server error code to an error using libpulse's name for the code.
 fn server_error(code: u32, what: &str) -> Error {
     const NAMES: [&str; 27] = [
         "no error",

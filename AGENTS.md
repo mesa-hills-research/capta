@@ -1,12 +1,12 @@
 # Notes for coding agents
 
-Capta records the microphone in pure Rust. README.md says what it does and `docs/` how it works.
-
-- The crate depends on the standard library alone, and on Windows and macOS on the system's own libraries, which it declares by hand. Keep it that way.
-- `unsafe` code only calls the system. It lives in `src/wasapi/com.rs` and `src/coreaudio/ffi.rs`, holds one operation per block with a `// SAFETY:` comment above it, and is listed in `docs/why-this-is-safe.md`, which a change to it updates. Linux forbids `unsafe`. The callback Core Audio calls takes no lock, allocates nothing and calls nothing but the queue.
-- Capta takes no locks. One thread per capture owns the connection or the device, and the `Capture` handle shares only a stop flag and a way to wake that thread with it, a clone of the socket, a duplicate of an event handle or the thread's own handle. Keep it that way. If a lock becomes unavoidable, don't hold it across a blocking call or an await, and take locks in one fixed order.
-- Everything read from the socket or the system is checked before it's used, and a malformed reply is an error, never a panic or an allocation of what the server claims.
-- A change in behaviour comes with a test. `src/pulse/tests.rs` runs the client against a fake server that answers with replies recorded from pipewire-pulse (`tests/fixtures/`). `cargo test -- --ignored` records from the machine's audio system, and CI runs it on Linux, macOS and Windows against a loopback device that plays a tone. A new field or event gets a fixture from a real server where one can be recorded.
-- Tests, fixtures, examples and docs use made-up paths and names, never a real machine's or person's, so a recorded fixture has its user and host names replaced (`fixture-user`, `fixture-host`).
-- Commit subjects are plain sentences saying the behaviour, as `git log` shows. Messages are public, so they say what changed and why for any user of the project.
-- Everything a user reads (error details, docs, comments) uses the fewest plain words that keep the meaning, as a person would explain it to a colleague. Join clauses with a period or a comma, not a colon or a semicolon. Error details are lowercase phrases that callers put into sentences of their own.
+- Keep the crate free of dependencies beyond the standard library and the system libraries on Windows and macOS. Declare the system APIs by hand.
+- Use `unsafe` only to call the system in `src/wasapi/com.rs` and `src/coreaudio/ffi.rs`. Limit each block to one unsafe operation and explain why it's sound in a `// SAFETY:` comment above it. Update `docs/why-this-is-safe.md` whenever a block changes. Linux forbids `unsafe`.
+- The Core Audio callback must take no locks, allocate no memory, and call only the queue.
+- Keep Capta free of locks. Each capture runs on one thread that owns the connection or device. The `Capture` handle shares only a stop flag and a way to wake the thread (a cloned socket, a duplicate event handle, or the thread handle). If you must add locks, take them in a fixed order and release them before any blocking call or await.
+- Check all data from the socket or the system before use. Return an error for a malformed reply. Don't panic or allocate memory based on an unchecked size from the server.
+- Add a test for each change in behaviour. `src/pulse/tests.rs` runs the client against a fake server that replays responses recorded from pipewire-pulse (`tests/fixtures/`). For each new field or event, record a fixture from a real server if possible.
+- `cargo test -- --ignored` records from the machine's audio system. CI runs it on Linux, macOS, and Windows with a tone playing through a loopback device.
+- Use fictitious paths and names in tests, fixtures, examples, and docs. Replace real user and host names in recorded fixtures with `fixture-user` and `fixture-host`.
+- Write commit subjects as plain sentences that describe the behaviour. See `git log` for examples. Commit messages are public, so explain what changed and why it matters to users.
+- Write error details, docs, and comments as you would explain something to a colleague. Use the fewest plain words that keep the meaning. Use periods or commas between clauses instead of colons or semicolons. Write error details as lowercase phrases so callers can use them in their own sentences.

@@ -1,9 +1,9 @@
-//! Recording from the audio system this machine runs, PulseAudio or PipeWire with
-//! pipewire-pulse on Linux, WASAPI on Windows and Core Audio on macOS.
+//! Tests capture through the local audio system. Linux uses PulseAudio or PipeWire with
+//! pipewire-pulse. Windows uses WASAPI and macOS uses Core Audio.
 //!
-//! `cargo test -- --ignored` records from the default microphone. When `CAPTA_TEST_TONE` holds
-//! the frequency of a tone that plays into the default input, as through a loopback device, the
-//! recordings must carry it.
+//! `cargo test -- --ignored` records from the default microphone. To check that the recording
+//! contains a specific tone, play it into the default input (for example through a loopback
+//! device) and set `CAPTA_TEST_TONE` to its frequency.
 
 #![cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
 
@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use capta::{Capture, ErrorKind, Options};
 
-/// What a device id starts with on this system.
+/// The device id prefix on this system.
 const PREFIX: &str = if cfg!(target_os = "windows") {
     "wasapi:"
 } else if cfg!(target_os = "macos") {
@@ -22,7 +22,7 @@ const PREFIX: &str = if cfg!(target_os = "windows") {
     ""
 };
 
-/// Whether each piece holds exactly `Options::piece`, as on macOS and Windows.
+/// True on macOS and Windows because each piece lasts exactly `Options::piece`.
 const EXACT_PIECES: bool = !cfg!(target_os = "linux");
 
 #[test]
@@ -30,7 +30,7 @@ fn listing_and_opening_agree() {
     let devices = match capta::devices() {
         Ok(devices) => devices,
         Err(error) => {
-            // No sound server, as on a build machine. Opening fails as well.
+            // A build machine may lack a sound server. Opening should fail too.
             let failed = capta::open(&Options::default(), |_, _| {}, |_| {}).unwrap_err();
             assert_eq!(failed.kind(), error.kind(), "{failed}");
             return;
@@ -54,7 +54,7 @@ fn listing_and_opening_agree() {
     assert_eq!(error.kind(), ErrorKind::NoDevice, "{error}");
 }
 
-/// What a capture heard, piece by piece.
+/// Receivers for audio pieces and capture errors.
 struct Heard {
     pieces: mpsc::Receiver<Vec<f32>>,
     errors: mpsc::Receiver<capta::Error>,
@@ -76,8 +76,8 @@ fn record(options: &Options) -> (Capture, Heard) {
     (capture, Heard { pieces, errors })
 }
 
-/// Records for `length` from the first audio. Returns the samples and how long they took to
-/// come.
+/// Records for `length` starting when the first piece arrives. Returns the samples and
+/// elapsed time.
 fn listen(heard: &Heard, length: Duration, piece: usize) -> (Vec<f32>, Duration) {
     let first = heard.pieces.recv_timeout(Duration::from_secs(3)).unwrap();
     let began = Instant::now();
@@ -95,7 +95,7 @@ fn listen(heard: &Heard, length: Duration, piece: usize) -> (Vec<f32>, Duration)
     (samples, began.elapsed())
 }
 
-/// Checks that `samples` carry the tone in `CAPTA_TEST_TONE`, when it's set.
+/// Checks for the tone in `samples` if `CAPTA_TEST_TONE` is set.
 fn check_tone(samples: &[f32], rate: u32) {
     let Some(tone) = std::env::var("CAPTA_TEST_TONE")
         .ok()
@@ -103,7 +103,7 @@ fn check_tone(samples: &[f32], rate: u32) {
     else {
         return;
     };
-    // The last second, away from the start.
+    // Use the last second to avoid the start of the recording.
     let last = &samples[samples.len().saturating_sub(rate as usize)..];
     let peak = last
         .iter()
@@ -259,7 +259,7 @@ fn a_capture_that_falls_behind_ends_as_overrun() {
         capta::open(
             &Options::default(),
             move |_, _| {
-                // Longer than the 2 s the system holds.
+                // Wait longer than the system's 2 s buffer can cover.
                 if calls.fetch_add(1, Ordering::SeqCst) == 10 {
                     std::thread::sleep(Duration::from_secs(4));
                 }

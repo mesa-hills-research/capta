@@ -1,5 +1,6 @@
-//! PulseAudio's "tagstruct" encoding. Each value is a type byte and its body, integers big
-//! endian, so the reader can skip any value without knowing what it means.
+//! PulseAudio's "tagstruct" encoding. Each value starts with a type byte followed by the
+//! body. The type lets the reader skip a value without knowing its meaning. Integers use
+//! big-endian byte order.
 
 /// The type byte of each kind of value.
 mod tag {
@@ -22,7 +23,6 @@ mod tag {
     pub const FORMAT_INFO: u8 = b'f';
 }
 
-/// A sample format, rate and channel count.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SampleSpec {
     pub format: u8,
@@ -30,7 +30,7 @@ pub struct SampleSpec {
     pub rate: u32,
 }
 
-/// Builds the body of a packet.
+/// An encoder for packet bodies.
 #[derive(Default)]
 pub struct Writer {
     pub bytes: Vec<u8>,
@@ -53,7 +53,8 @@ impl Writer {
         self
     }
 
-    /// A string, or the null string for `None`. It ends at a NUL inside, as on the server.
+    /// Writes a string or the null string for `None`. An embedded NUL ends the string just
+    /// as it does on the server.
     pub fn string(&mut self, value: Option<&str>) -> &mut Self {
         match value {
             Some(text) => {
@@ -98,7 +99,7 @@ impl Writer {
         self
     }
 
-    /// A property list of string values, each stored with its NUL as the protocol wants.
+    /// Writes a property list. The protocol requires a trailing NUL on each string value.
     pub fn proplist(&mut self, properties: &[(&str, &str)]) -> &mut Self {
         self.bytes.push(tag::PROPLIST);
         for (key, value) in properties {
@@ -113,7 +114,7 @@ impl Writer {
     }
 }
 
-/// A value that isn't what the reader expected, or a body that ends early.
+/// An unexpected value or a truncated packet body.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Malformed(pub String);
 
@@ -126,8 +127,8 @@ impl Malformed {
     }
 }
 
-/// Reads a body. Readers of single values check the type byte, and [`Reader::skip`] passes
-/// over any value, so replies keep working when a server adds fields.
+/// A decoder for packet bodies. Each read checks the type byte. [`Reader::skip`] can skip
+/// any supported type, so the client can still read replies when a server adds fields.
 pub struct Reader<'a> {
     bytes: &'a [u8],
     at: usize,
@@ -142,7 +143,6 @@ impl<'a> Reader<'a> {
         self.at >= self.bytes.len()
     }
 
-    /// The bytes not read yet.
     pub fn rest(&self) -> &'a [u8] {
         &self.bytes[self.at.min(self.bytes.len())..]
     }
@@ -200,7 +200,7 @@ impl<'a> Reader<'a> {
         }
     }
 
-    /// A string, `None` for the null string. Bytes that aren't UTF-8 are replaced.
+    /// Reads a string and replaces invalid UTF-8 sequences. Returns `None` for the null string.
     pub fn string(&mut self) -> Result<Option<String>, Malformed> {
         match self.peek_tag() {
             Some(tag::STRING_NULL) => {
@@ -242,7 +242,7 @@ impl<'a> Reader<'a> {
         Ok(self.take(count)?.to_vec())
     }
 
-    /// A property list, its string values without their NUL.
+    /// Reads a property list and strips the trailing NUL from each string value.
     pub fn proplist(&mut self) -> Result<Vec<(String, String)>, Malformed> {
         self.expect(tag::PROPLIST, "a property list")?;
         let mut properties = Vec::new();
@@ -259,7 +259,7 @@ impl<'a> Reader<'a> {
         Ok(properties)
     }
 
-    /// Passes over one value of any type.
+    /// Skips one value of any supported type.
     pub fn skip(&mut self) -> Result<(), Malformed> {
         let Some(found) = self.peek_tag() else {
             return Err(Malformed::expected("a value", None));
@@ -364,7 +364,7 @@ mod tests {
         w.bytes.extend_from_slice(&5u64.to_be_bytes());
         w.bytes.push(b'V');
         w.bytes.extend_from_slice(&5u32.to_be_bytes());
-        // A format info, its encoding and an empty property list.
+        // Format info consists of an encoding and a property list.
         w.bytes.extend_from_slice(&[b'f', b'B', 1]);
         w.proplist(&[]);
         let mut r = Reader::new(&w.bytes);

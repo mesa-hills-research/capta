@@ -5,16 +5,17 @@
   </picture>
 </h1>
 
-Capta records the microphone in pure Rust, with no dependencies. On Linux it speaks the
-PulseAudio native protocol over the sound server's socket, which PulseAudio and PipeWire both
-serve, so building it needs no C library and no system package such as `libasound2-dev`. On
-Windows it records through WASAPI and on macOS through Core Audio, calling the system's own
-libraries directly. The system mixes the device down to mono and resamples it to the rate you
-ask for.
+Capta records audio from a microphone in pure Rust with no dependencies. The system mixes
+input channels down to mono and resamples the audio to the rate you request. If Windows or
+macOS rejects that rate, Capta tries the device's own rate instead.
+
+On Linux, Capta uses the PulseAudio native protocol over a Unix socket. You can build it
+without a C library or a system development package like `libasound2-dev`. Capta calls the
+system libraries directly on Windows (WASAPI) and macOS (Core Audio).
 
 <picture>
   <source media="(prefers-reduced-motion: reduce)" srcset="https://raw.githubusercontent.com/mesa-hills-research/capta/main/docs/images/capta-demo.png">
-  <img src="https://raw.githubusercontent.com/mesa-hills-research/capta/main/docs/images/capta-demo.gif" alt="A terminal level meter records a spoken sentence through Capta, drawing bars for its loudness as it goes." width="830">
+  <img src="https://raw.githubusercontent.com/mesa-hills-research/capta/main/docs/images/capta-demo.gif" alt="A level meter in the terminal draws bars to show the volume as Capta records a spoken sentence." width="830">
 </picture>
 
 ## Install
@@ -23,8 +24,8 @@ ask for.
 cargo add capta
 ```
 
-On Linux it needs PulseAudio, or PipeWire with pipewire-pulse, which the desktops of Ubuntu,
-Fedora and Debian run by default. A Flatpak needs `--socket=pulseaudio`.
+On Linux you need PulseAudio or PipeWire with pipewire-pulse. The desktop editions of
+Ubuntu, Fedora, and Debian run one of these by default. Flatpak apps need `--socket=pulseaudio`.
 
 ## Record
 
@@ -39,18 +40,20 @@ let capture = capta::open(
 // It records until `capture` is dropped.
 ```
 
-The default options record the default device at 16 kHz. `capta::devices()` lists the input
-devices, and `Options::device` picks one by its id. `open` blocks until the recording runs,
-usually for tens to hundreds of milliseconds, and gives up after 3 s, so call it off a UI thread.
+This records from the system's default input device at 16 kHz. To choose another microphone,
+call `capta::devices()` to list the inputs and set `Options::device` to the microphone's id.
 
-The example records into a WAV file.
+Call `open` off the UI thread. It blocks until recording starts or fails. This usually takes
+tens to hundreds of milliseconds. The timeout is 3 s.
+
+To record five seconds of audio to a WAV file, run the example:
 
 ```text
 cargo run --example capta-record -- speech.wav 5
 ```
 
-[How it works](docs/how-it-works.md) covers the protocol, threads, errors and the Windows and
-macOS backends. [Why this is safe](docs/why-this-is-safe.md) argues for every `unsafe` block.
+[How it works](docs/how-it-works.md) covers the protocol, threads, errors, and platform
+backends. [Why this is safe](docs/why-this-is-safe.md) explains each `unsafe` block.
 
 ## Licence
 

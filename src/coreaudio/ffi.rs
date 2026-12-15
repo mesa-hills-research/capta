@@ -1,9 +1,9 @@
-//! The parts of Core Foundation, Core Audio and Audio Toolbox that Capta calls, declared by hand
-//! from the macOS SDK headers, with safe wrappers around them.
+//! Safe wrappers for the parts of Core Foundation, Core Audio, and Audio Toolbox that Capta
+//! uses. The declarations come from the macOS SDK headers and are written by hand.
 //!
-//! A [`Queue`] calls back on a thread of Audio Toolbox's own, where Capta's callback takes no
-//! lock, allocates nothing and calls nothing but the queue. Every `unsafe` block is listed and
-//! argued in docs/why-this-is-safe.md.
+//! The callback for a [`Queue`] runs on an Audio Toolbox thread. It takes no locks, allocates
+//! nothing, and calls only the queue. See docs/why-this-is-safe.md for the safety argument
+//! for each `unsafe` block.
 
 use std::ffi::{c_char, c_void};
 use std::mem::offset_of;
@@ -23,7 +23,7 @@ type AudioQueueRef = *mut c_void;
 const SYSTEM_OBJECT: AudioObjectId = 1;
 const UNKNOWN_OBJECT: AudioObjectId = 0;
 
-/// Four-character codes, as the headers spell them.
+/// Converts a four-character code from the headers to its numeric value.
 const fn code(text: &[u8; 4]) -> u32 {
     u32::from_be_bytes(*text)
 }
@@ -40,20 +40,18 @@ const DEVICE_IS_ALIVE: u32 = code(b"livn");
 const DEVICE_NOMINAL_SAMPLE_RATE: u32 = code(b"nsrt");
 const QUEUE_CURRENT_DEVICE: u32 = code(b"aqcd");
 const FORMAT_LINEAR_PCM: u32 = code(b"lpcm");
-/// `kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked`, in the machine's byte order.
+/// Native-endian floats with `kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked`.
 const FORMAT_FLAGS_FLOAT_PACKED: u32 = 1 | 8;
 /// `kAudioTimeStampSampleTimeValid`.
 const SAMPLE_TIME_VALID: u32 = 1;
 const STRING_ENCODING_UTF8: u32 = 0x0800_0100;
-/// The longest string read, in bytes. Real ones are far smaller.
+/// The maximum string buffer size in bytes.
 const MAX_STRING_BYTES: usize = 64 * 1024;
 
-/// Why a call failed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Failure {
-    /// The system's status code.
     Status(OsStatus),
-    /// The system answered with something of the wrong size or kind.
+    /// The system returned a value of the wrong size or type.
     Malformed(&'static str),
 }
 
@@ -86,7 +84,7 @@ struct StreamDescription {
     reserved: u32,
 }
 
-/// `SMPTETime`, inside a time stamp.
+/// The `SMPTETime` field of a timestamp.
 #[repr(C)]
 struct SmpteTime {
     subframes: i16,
@@ -100,8 +98,8 @@ struct SmpteTime {
     frames: i16,
 }
 
-/// `AudioTimeStamp`. Capta reads only its flags and the sample time they vouch for, through
-/// [`read_start`].
+/// An `AudioTimeStamp`. [`read_start`] checks the flags before reading the sample time.
+/// It reads the sample time only if valid and ignores all other fields.
 #[repr(C)]
 struct TimeStamp {
     sample_time: f64,
@@ -113,8 +111,8 @@ struct TimeStamp {
     reserved: u32,
 }
 
-/// `AudioQueueBuffer`. Capta reads only the fields the queue sets for a PCM recording, through
-/// [`read_filled`], and never the struct as a whole.
+/// An `AudioQueueBuffer`. [`read_filled`] reads only the fields the queue sets for PCM
+/// recording. Capta never reads the whole struct.
 #[repr(C)]
 struct QueueBuffer {
     capacity: u32,
@@ -207,7 +205,7 @@ unsafe extern "C" {
     fn AudioQueueDispose(queue: AudioQueueRef, immediate: u8) -> OsStatus;
 }
 
-/// A property value that any bit pattern of its size is valid for.
+/// A property type that accepts every bit pattern of its size.
 trait Plain: Copy {
     const ZERO: Self;
 }
@@ -232,15 +230,14 @@ fn address(selector: u32, scope: u32) -> PropertyAddress {
     }
 }
 
-/// Reads a property that holds one `T`.
 fn property<T: Plain>(object: AudioObjectId, selector: u32, scope: u32) -> Result<T, Failure> {
     let address = address(selector, scope);
     let mut value = T::ZERO;
     let expected = size_of::<T>() as u32;
     let mut size = expected;
-    // SAFETY: `address` is a valid property address, there's no qualifier, and `value` is a
-    // `T` with `size` bytes of room. The call writes at most `size` bytes and sets `size` to
-    // what it wrote.
+    // SAFETY: `address` is a valid property address without a qualifier. The `T` in `value`
+    // has room for `size` bytes. The call writes at most that many and updates `size` with
+    // the number of bytes written.
     let status = unsafe {
         AudioObjectGetPropertyData(
             object,
@@ -258,19 +255,17 @@ fn property<T: Plain>(object: AudioObjectId, selector: u32, scope: u32) -> Resul
     Ok(value)
 }
 
-/// The size of a property's value, in bytes.
 fn property_size(object: AudioObjectId, selector: u32, scope: u32) -> Result<u32, Failure> {
     let address = address(selector, scope);
     let mut size = 0;
-    // SAFETY: `address` is a valid property address, there's no qualifier, and `size` is a
-    // valid place for the size.
+    // SAFETY: `address` is a valid property address without a qualifier. `size` can hold
+    // the result.
     let status =
         unsafe { AudioObjectGetPropertyDataSize(object, &address, 0, ptr::null(), &mut size) };
     check(status)?;
     Ok(size)
 }
 
-/// The system's audio devices.
 pub(crate) fn devices() -> Result<Vec<AudioObjectId>, Failure> {
     let item = size_of::<AudioObjectId>();
     let size = property_size(SYSTEM_OBJECT, HARDWARE_DEVICES, SCOPE_GLOBAL)?;
@@ -281,9 +276,9 @@ pub(crate) fn devices() -> Result<Vec<AudioObjectId>, Failure> {
     let mut devices = vec![UNKNOWN_OBJECT; count];
     let mut size = (count * item) as u32;
     let address = address(HARDWARE_DEVICES, SCOPE_GLOBAL);
-    // SAFETY: `address` is a valid property address, there's no qualifier, and `devices` has
-    // `size` bytes of room for device ids, of which the call writes at most `size` and says how
-    // many.
+    // SAFETY: `address` is a valid property address without a qualifier. `devices` has room
+    // for `size` bytes of device ids. The call writes at most that many bytes and reports
+    // how many it wrote.
     let status = unsafe {
         AudioObjectGetPropertyData(
             SYSTEM_OBJECT,
@@ -302,57 +297,53 @@ pub(crate) fn devices() -> Result<Vec<AudioObjectId>, Failure> {
     Ok(devices)
 }
 
-/// The default input device, or none when the system has none.
+/// Returns the default input device or `None` if the system has none.
 pub(crate) fn default_input() -> Result<Option<AudioObjectId>, Failure> {
     let device: u32 = property(SYSTEM_OBJECT, HARDWARE_DEFAULT_INPUT_DEVICE, SCOPE_GLOBAL)?;
     Ok((device != UNKNOWN_OBJECT).then_some(device))
 }
 
-/// Whether the device has an input stream.
 pub(crate) fn has_input(device: AudioObjectId) -> Result<bool, Failure> {
     Ok(property_size(device, DEVICE_STREAMS, SCOPE_INPUT)? > 0)
 }
 
-/// The device's persistent unique id.
+/// Returns the device's persistent unique id.
 pub(crate) fn uid(device: AudioObjectId) -> Result<String, Failure> {
     let uid = copied_string(device, DEVICE_UID)?;
     uid.text()
         .ok_or(Failure::Malformed("a device UID that isn't valid UTF-8"))
 }
 
-/// The device's name, or none when it has none.
 pub(crate) fn name(device: AudioObjectId) -> Result<Option<String>, Failure> {
     Ok(copied_string(device, OBJECT_NAME)?.text())
 }
 
-/// The rate the device runs at.
 pub(crate) fn nominal_rate(device: AudioObjectId) -> Result<f64, Failure> {
     property(device, DEVICE_NOMINAL_SAMPLE_RATE, SCOPE_GLOBAL)
 }
 
-/// Whether the device is still there.
 pub(crate) fn is_alive(device: AudioObjectId) -> Result<bool, Failure> {
     Ok(property::<u32>(device, DEVICE_IS_ALIVE, SCOPE_GLOBAL)? != 0)
 }
 
-/// Reads a property that hands the caller a string to release.
+/// Reads a string property that the caller must release.
 fn copied_string(device: AudioObjectId, selector: u32) -> Result<CfString, Failure> {
     let string: CfStringRef = property(device, selector, SCOPE_GLOBAL)?;
     let string = NonNull::new(string.cast_mut()).ok_or(Failure::Malformed("a null string"))?;
-    // SAFETY: the UID and name properties hand over a CFString the caller releases, as
-    // AudioHardware.h says of every CFType property.
+    // SAFETY: AudioHardware.h requires the caller to release every CFType property value.
+    // This includes the CFString returned for the UID or name.
     Ok(unsafe { CfString::from_owned(string) })
 }
 
-/// A CFString this code holds a reference to, released when dropped.
+/// An owned reference to a CFString. Dropping the wrapper releases it.
 pub(crate) struct CfString(NonNull<c_void>);
 
 impl CfString {
     pub(crate) fn new(text: &str) -> Result<CfString, Failure> {
         let length =
             CfIndex::try_from(text.len()).map_err(|_| Failure::Malformed("a string too long"))?;
-        // SAFETY: `text` is `length` bytes of UTF-8, the null allocator is the default one, and
-        // the call copies the bytes.
+        // SAFETY: The call copies `length` bytes of UTF-8 from `text`. A null allocator
+        // selects the default allocator.
         let string = unsafe {
             CFStringCreateWithBytes(ptr::null(), text.as_ptr(), length, STRING_ENCODING_UTF8, 0)
         };
@@ -363,11 +354,11 @@ impl CfString {
         Ok(unsafe { CfString::from_owned(string) })
     }
 
-    /// Takes over a reference to a CFString.
+    /// Takes ownership of a CFString reference.
     ///
     /// # Safety
     ///
-    /// `string` is a CFString the caller owns a reference to and hands over.
+    /// The caller must own and transfer one reference to the CFString at `string`.
     unsafe fn from_owned(string: NonNull<c_void>) -> CfString {
         CfString(string)
     }
@@ -376,19 +367,20 @@ impl CfString {
         self.0.as_ptr().cast_const()
     }
 
-    /// The string as UTF-8, or none when it's longer than [`MAX_STRING_BYTES`].
+    /// Returns the string as UTF-8. Returns `None` if the maximum encoded size plus the
+    /// terminating NUL exceeds [`MAX_STRING_BYTES`].
     pub(crate) fn text(&self) -> Option<String> {
         // SAFETY: `self` holds a reference to a live CFString.
         let length = unsafe { CFStringGetLength(self.as_ptr()) };
-        // SAFETY: a pure computation on a length, which returns kCFNotFound on overflow.
+        // SAFETY: The calculation uses only the length and returns kCFNotFound on overflow.
         let most = unsafe { CFStringGetMaximumSizeForEncoding(length, STRING_ENCODING_UTF8) };
         let size = usize::try_from(most).ok()?.checked_add(1)?;
         if size > MAX_STRING_BYTES {
             return None;
         }
         let mut bytes = vec![0u8; size];
-        // SAFETY: `self` is a live CFString, and `bytes` has room for `size` bytes, which the
-        // call fills with the string and a terminating NUL, or fails.
+        // SAFETY: `self` holds a live CFString. The call writes the string and a terminating
+        // NUL within the `size` bytes available in `bytes` or fails.
         let copied = unsafe {
             CFStringGetCString(
                 self.as_ptr(),
@@ -408,36 +400,37 @@ impl CfString {
 
 impl Drop for CfString {
     fn drop(&mut self) {
-        // SAFETY: `self` owns one reference, given back once here.
+        // SAFETY: `self` releases its one reference exactly once.
         unsafe { CFRelease(self.as_ptr()) };
     }
 }
 
-/// What a queue's callback shares with the capture thread. The callback pushes samples and
-/// records how recording went, and the capture thread pops them, all through atomics.
+/// State shared by the queue callback and the capture thread. The callback pushes samples
+/// and records failures. The capture thread pops samples. All updates use atomics.
 struct Inbox {
     ring: Ring,
-    /// Where the next buffer should start, as the bits of an `f64`, or NaN before the first.
+    /// The expected start of the next buffer as the bits of an `f64`. It starts at NaN.
     next_start: AtomicU64,
     tolerance: f64,
-    /// A [`Gathered`], once it isn't `Fine`, encoded by [`Gathered::bits`].
+    /// The first [`Gathered`] status other than `Fine`. [`Gathered::bits`] encodes it for
+    /// atomic storage.
     state: AtomicU64,
     closing: AtomicBool,
-    /// Whether a callback is taking a buffer, so that only one pushes to the ring at a time.
+    /// True while a callback processes a buffer. Only one callback can push at a time.
     taking: AtomicBool,
 }
 
-/// How recording went since it started.
+/// The recording status since capture began.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Gathered {
     Fine,
-    /// Audio was lost before the last buffer, by the queue.
+    /// The queue lost audio before the last buffer.
     Gap,
     /// The capture thread fell behind and the ring filled.
     Full,
-    /// A buffer held a part of a frame.
+    /// A buffer contained a partial frame.
     Malformed,
-    /// A buffer couldn't go back to the queue.
+    /// Returning a buffer to the queue failed.
     Failed(OsStatus),
     /// Two callbacks ran at once, so the order of their buffers is unknown.
     Overlap,
@@ -474,7 +467,7 @@ impl Inbox {
         Gathered::from_bits(self.state.load(Ordering::Acquire))
     }
 
-    /// Records how recording went, unless something went wrong before.
+    /// Records the failure unless an earlier failure is already set.
     fn fail(&self, how: Gathered) {
         let _ = self.state.compare_exchange(
             Gathered::Fine.bits(),
@@ -484,8 +477,9 @@ impl Inbox {
         );
     }
 
-    /// Takes a buffer, unless another callback is taking one, which ends the recording. So the
-    /// ring has one producer at a time, whatever threads the queue calls back on.
+    /// Processes a buffer or ends the recording if another callback is processing one.
+    /// Only one producer can write to the ring at a time even when callbacks run on
+    /// different threads.
     fn take(&self, bytes: &[u8], start: Option<f64>) {
         if self.taking.swap(true, Ordering::Acquire) {
             self.fail(Gathered::Overlap);
@@ -495,7 +489,7 @@ impl Inbox {
         self.taking.store(false, Ordering::Release);
     }
 
-    /// Takes a buffer's bytes and the sample time they start at, when the queue gave one.
+    /// Processes a buffer's bytes and the starting sample time if the queue supplied one.
     fn receive(&self, bytes: &[u8], start: Option<f64>) {
         if self.state() != Gathered::Fine {
             return;
@@ -534,21 +528,22 @@ struct Filled {
     byte_size: u32,
 }
 
-/// Reads the capacity, data pointer and byte size of `buffer`, and none of its other fields,
-/// which the queue may leave unwritten for a buffer without packet descriptions.
+/// Reads only the capacity, data pointer, and byte count of `buffer`. The queue may leave
+/// other fields uninitialized for buffers without packet descriptions.
 ///
 /// # Safety
 ///
-/// `buffer` points to an `AudioQueueBuffer` whose `mAudioDataBytesCapacity`, `mAudioData` and
-/// `mAudioDataByteSize` are initialized and not written during the call.
+/// `buffer` must point to an `AudioQueueBuffer`. The fields `mAudioDataBytesCapacity`,
+/// `mAudioData`, and `mAudioDataByteSize` must be initialized. Nothing may write to them
+/// during the call.
 unsafe fn read_filled(buffer: NonNull<QueueBuffer>) -> Filled {
     let base = buffer.as_ptr().cast::<u8>();
     let capacity = base.wrapping_add(offset_of!(QueueBuffer, capacity));
     let data = base.wrapping_add(offset_of!(QueueBuffer, data));
     let byte_size = base.wrapping_add(offset_of!(QueueBuffer, byte_size));
     Filled {
-        // SAFETY: by the contract the field is initialized. Its offset within the `repr(C)`
-        // struct keeps it inside the buffer and aligned as a `u32`.
+        // SAFETY: The caller guarantees this field is initialized. Its offset in the
+        // `repr(C)` struct gives an in-bounds pointer aligned for `u32`.
         capacity: unsafe { capacity.cast::<u32>().read() },
         // SAFETY: as above, for the pointer field.
         data: unsafe { data.cast::<*mut c_void>().read() },
@@ -557,28 +552,28 @@ unsafe fn read_filled(buffer: NonNull<QueueBuffer>) -> Filled {
     }
 }
 
-/// Reads the sample time a time stamp holds, when its flags say it holds one, and nothing
-/// else of it.
+/// Reads only the timestamp flags and the sample time if the flags mark it as valid.
 ///
 /// # Safety
 ///
-/// `start` points to an `AudioTimeStamp` whose `mFlags` is initialized, and whose `mSampleTime`
-/// is initialized when `mFlags` says it's valid, neither written during the call.
+/// `start` must point to an `AudioTimeStamp` with initialized `mFlags`. If `mFlags` marks
+/// `mSampleTime` as valid, that field must also be initialized. Nothing may write to either
+/// field during the call.
 unsafe fn read_start(start: NonNull<TimeStamp>) -> Option<f64> {
     let base = start.as_ptr().cast::<u8>();
     let flags = base.wrapping_add(offset_of!(TimeStamp, flags));
     let sample_time = base.wrapping_add(offset_of!(TimeStamp, sample_time));
-    // SAFETY: by the contract the flags are initialized. The offset within the `repr(C)` struct
-    // keeps them inside it and aligned as a `u32`.
+    // SAFETY: The caller guarantees the flags are initialized. The field offset in the
+    // `repr(C)` struct gives an in-bounds pointer aligned for `u32`.
     let flags = unsafe { flags.cast::<u32>().read() };
     (flags & SAMPLE_TIME_VALID != 0).then(|| {
-        // SAFETY: the flags say the sample time is set, at an offset aligned for an `f64`.
+        // SAFETY: The flags indicate the sample time is set. Its offset is aligned for `f64`.
         unsafe { sample_time.cast::<f64>().read() }
     })
 }
 
-/// What a recording queue calls on one of its own threads with each filled buffer. It takes no
-/// lock, allocates nothing and calls nothing but `AudioQueueEnqueueBuffer`.
+/// Processes each filled buffer on one of the recording queue's threads. The callback takes
+/// no locks, allocates nothing, and calls only `AudioQueueEnqueueBuffer`.
 extern "C" fn on_buffer(
     user: *mut c_void,
     queue: AudioQueueRef,
@@ -587,10 +582,10 @@ extern "C" fn on_buffer(
     _descriptions: u32,
     _description: *const c_void,
 ) {
-    // SAFETY: `user` is the inbox of the `Queue` that made this queue. The `Queue` holds it
-    // until AudioQueueDispose has returned on the capture thread, after which no callback runs.
-    // It's `Sync` and changes only through atomics, so this shared reference is valid on this
-    // thread while the capture thread holds another.
+    // SAFETY: `user` points to the inbox owned by this `Queue`. The inbox outlives the call
+    // to AudioQueueDispose on the capture thread. No callback runs after that call returns.
+    // The inbox is `Sync` and changes only through atomics, so this thread and the capture
+    // thread can hold shared references at the same time.
     let inbox = unsafe { &*user.cast::<Inbox>() };
     if inbox.closing.load(Ordering::Acquire) {
         return;
@@ -598,20 +593,20 @@ extern "C" fn on_buffer(
     let Some(buffer) = NonNull::new(buffer) else {
         return;
     };
-    // SAFETY: the queue hands the callback one of its own buffers, allocated by
-    // AudioQueueAllocateBuffer, which sets its capacity and data pointer and, once filled, its
-    // byte size. Nothing writes them until the buffer is enqueued again below.
+    // SAFETY: The queue supplies one of its own buffers. AudioQueueAllocateBuffer sets the
+    // capacity and data pointer. The queue sets the byte count when it fills the buffer.
+    // These fields stay unchanged until the callback enqueues the buffer again below.
     let filled = unsafe { read_filled(buffer) };
     let start = match NonNull::new(start.cast_mut()) {
-        // SAFETY: when not null, `start` points to the buffer's time stamp, valid during the
-        // callback, whose flags say which of its fields are set.
+        // SAFETY: A non-null `start` points to the buffer's timestamp and stays valid for
+        // the callback. The flags identify the initialized fields.
         Some(start) => unsafe { read_start(start) },
         None => None,
     };
     match NonNull::new(filled.data.cast::<u8>()) {
         Some(data) if filled.byte_size <= filled.capacity => {
-            // SAFETY: the buffer's data holds `capacity` bytes, of which the queue filled the
-            // first `byte_size`, and they stay unchanged until the buffer is enqueued again.
+            // SAFETY: The buffer holds `capacity` bytes. The queue filled the first
+            // `byte_size` bytes. They stay unchanged until the buffer is enqueued again.
             let bytes =
                 unsafe { std::slice::from_raw_parts(data.as_ptr(), filled.byte_size as usize) };
             inbox.take(bytes, start);
@@ -619,8 +614,8 @@ extern "C" fn on_buffer(
         None if filled.byte_size == 0 => {}
         _ => inbox.fail(Gathered::Malformed),
     }
-    // SAFETY: `queue` and `buffer` are the ones the queue passed. An input queue takes a buffer
-    // back with no packet descriptions.
+    // SAFETY: The queue supplied both `queue` and `buffer`. An input queue takes no packet
+    // descriptions when the callback returns a buffer.
     let status = unsafe { AudioQueueEnqueueBuffer(queue, buffer.as_ptr(), 0, ptr::null()) };
     if status != 0 {
         inbox.fail(Gathered::Failed(status));
@@ -630,15 +625,16 @@ extern "C" fn on_buffer(
 /// A recording Audio Queue. Dropping it disposes of the queue.
 pub(crate) struct Queue {
     queue: NonNull<c_void>,
-    // Freed after the queue is disposed of, since fields drop after `drop` runs. An `Arc`, not a
-    // `Box`, since the callback reads it through a shared pointer on another thread while the
-    // `Queue` moves.
+    // Fields drop after `drop` returns, so the inbox outlives queue disposal. Use an `Arc`
+    // instead of a `Box` because the callback reads the inbox through a shared pointer on
+    // another thread while the `Queue` moves.
     inbox: Arc<Inbox>,
 }
 
 impl Queue {
-    /// A queue that records mono floats at `rate`, holds up to `capacity` samples for the
-    /// capture thread, and lets buffer start times drift by up to `tolerance` frames.
+    /// Creates a queue for mono floats at `rate`. The queue holds up to `capacity` samples
+    /// for the capture thread and allows up to `tolerance` frames of drift in buffer start
+    /// times.
     pub(crate) fn new_input(rate: u32, capacity: usize, tolerance: f64) -> Result<Queue, Failure> {
         let inbox = Arc::new(Inbox {
             ring: Ring::new(capacity),
@@ -661,9 +657,9 @@ impl Queue {
         };
         let user = Arc::as_ptr(&inbox).cast_mut().cast::<c_void>();
         let mut queue = ptr::null_mut();
-        // SAFETY: `format` is a valid linear PCM description, `on_buffer` matches the callback
-        // type, `user` is the inbox that outlives the queue, a null run loop has the queue call
-        // back on its own thread, and `queue` is a valid place for the result.
+        // SAFETY: `format` describes valid linear PCM and `on_buffer` matches the callback
+        // type. `user` points to the inbox that outlives the queue. A null run loop makes
+        // the queue run the callback on its own thread. `queue` can hold the result.
         let status = unsafe {
             AudioQueueNewInput(
                 &format,
@@ -680,11 +676,11 @@ impl Queue {
         Ok(Queue { queue, inbox })
     }
 
-    /// Records from the device whose UID is `uid` instead of the default.
+    /// Selects the device with UID `uid` instead of the default device.
     pub(crate) fn set_device(&self, uid: &CfString) -> Result<(), Failure> {
         let uid = uid.as_ptr();
-        // SAFETY: the queue is live, and the property takes a CFString, passed as a pointer to
-        // it with its size. The queue retains the string.
+        // SAFETY: The queue is live. The property takes the address and size of a CFStringRef.
+        // The queue retains the string.
         let status = unsafe {
             AudioQueueSetProperty(
                 self.queue.as_ptr(),
@@ -696,18 +692,18 @@ impl Queue {
         check(status)
     }
 
-    /// Gives the queue `count` buffers of `bytes` each to record into.
+    /// Adds `count` recording buffers of `bytes` bytes each to the queue.
     pub(crate) fn add_buffers(&self, count: usize, bytes: u32) -> Result<(), Failure> {
         for _ in 0..count {
             let mut buffer = ptr::null_mut();
-            // SAFETY: the queue is live and `buffer` a valid place for the new buffer, which the
-            // queue owns and frees when it's disposed of.
+            // SAFETY: The queue is live and `buffer` can hold the new buffer pointer. The
+            // queue owns the buffer and frees it on disposal.
             check(unsafe { AudioQueueAllocateBuffer(self.queue.as_ptr(), bytes, &mut buffer) })?;
             if buffer.is_null() {
                 return Err(Failure::Malformed("a null buffer"));
             }
-            // SAFETY: `buffer` is the queue's own, not enqueued yet, and an input queue takes no
-            // packet descriptions.
+            // SAFETY: The queue owns `buffer` and hasn't enqueued it yet. An input queue
+            // takes no packet descriptions.
             let status =
                 unsafe { AudioQueueEnqueueBuffer(self.queue.as_ptr(), buffer, 0, ptr::null()) };
             check(status)?;
@@ -716,12 +712,12 @@ impl Queue {
     }
 
     pub(crate) fn start(&self) -> Result<(), Failure> {
-        // SAFETY: the queue is live, and a null start time means as soon as possible.
+        // SAFETY: The queue is live. A null start time requests an immediate start.
         check(unsafe { AudioQueueStart(self.queue.as_ptr(), ptr::null()) })
     }
 
-    /// Moves the samples gathered since the last call to `out`, and says how recording went.
-    /// The state is read first, so the samples include every one before a gap.
+    /// Moves the samples gathered since the last call into `out` and returns the recording
+    /// status. Reading the status first ensures the samples include everything before a gap.
     pub(crate) fn drain(&self, out: &mut Vec<f32>) -> Gathered {
         let state = self.inbox.state();
         self.inbox.ring.pop_into(out);
@@ -732,9 +728,9 @@ impl Queue {
 impl Drop for Queue {
     fn drop(&mut self) {
         self.inbox.closing.store(true, Ordering::Release);
-        // SAFETY: the queue is live and disposed of once, here, on the capture thread, which
-        // isn't the queue's callback thread. Disposing immediately means no callback runs after
-        // this returns, so the inbox can go after it.
+        // SAFETY: The capture thread disposes of the live queue exactly once. The callback
+        // runs on a different thread. Immediate disposal guarantees that no callback runs
+        // after this call returns, so it's safe to free the inbox then.
         unsafe { AudioQueueDispose(self.queue.as_ptr(), 1) };
     }
 }
@@ -864,7 +860,7 @@ mod tests {
     fn a_second_callback_at_once_ends_the_recording() {
         let inbox = inbox(64);
         inbox.take(&bytes(&[0.5]), None);
-        // A callback is still taking its buffer when another comes.
+        // Simulate a second callback while the first is still processing its buffer.
         inbox.taking.store(true, Ordering::SeqCst);
         inbox.take(&bytes(&[0.25]), None);
         assert_eq!(inbox.state(), Gathered::Overlap);
@@ -875,17 +871,17 @@ mod tests {
 
     #[test]
     fn a_filled_buffer_is_read_without_its_unset_fields() {
-        // Only the three fields the queue sets are written. Under Miri, reading any other
-        // field, as a whole-struct read does, fails the test.
+        // Initialize only the three fields the queue sets. Miri catches reads of any other
+        // field, including a read of the whole struct.
         let mut buffer = std::mem::MaybeUninit::<QueueBuffer>::uninit();
         let mut audio = [0u8; 8];
-        // Every pointer comes from this one, so none invalidates another.
+        // Derive all pointers from this one so they don't invalidate each other.
         let raw = buffer.as_mut_ptr();
         let base = raw.cast::<u8>();
         let capacity = base.wrapping_add(offset_of!(QueueBuffer, capacity));
         let data = base.wrapping_add(offset_of!(QueueBuffer, data));
         let byte_size = base.wrapping_add(offset_of!(QueueBuffer, byte_size));
-        // SAFETY: each pointer is a field of `buffer`'s storage, aligned for its type.
+        // SAFETY: Each pointer addresses a field in `buffer` and is aligned for its type.
         unsafe { capacity.cast::<u32>().write(8) };
         // SAFETY: as above.
         unsafe { data.cast::<*mut c_void>().write(audio.as_mut_ptr().cast()) };
@@ -907,21 +903,21 @@ mod tests {
     #[test]
     fn a_time_stamp_is_read_only_as_far_as_its_flags_say() {
         let mut stamp = std::mem::MaybeUninit::<TimeStamp>::uninit();
-        // Every pointer comes from this one, so none invalidates another.
+        // Derive all pointers from this one so they don't invalidate each other.
         let raw = stamp.as_mut_ptr();
         let base = raw.cast::<u8>();
         let flags = base.wrapping_add(offset_of!(TimeStamp, flags));
         let sample_time = base.wrapping_add(offset_of!(TimeStamp, sample_time));
-        // SAFETY: the pointer is the flags field of `stamp`'s storage, aligned for a `u32`.
+        // SAFETY: The pointer addresses the flags field in `stamp` and is aligned for `u32`.
         unsafe { flags.cast::<u32>().write(0) };
         let start = NonNull::new(raw).unwrap();
-        // SAFETY: the flags are initialized and say nothing else is.
+        // SAFETY: The flags are initialized and mark all other fields as invalid.
         assert_eq!(unsafe { read_start(start) }, None);
         // SAFETY: as above.
         unsafe { flags.cast::<u32>().write(SAMPLE_TIME_VALID | 2) };
-        // SAFETY: the pointer is the sample time field, aligned for an `f64`.
+        // SAFETY: The pointer addresses the sample time field and is aligned for `f64`.
         unsafe { sample_time.cast::<f64>().write(320.0) };
-        // SAFETY: the flags and the sample time they vouch for are initialized.
+        // SAFETY: The flags and sample time are initialized. The flags mark the time as valid.
         assert_eq!(unsafe { read_start(start) }, Some(320.0));
     }
 

@@ -1,18 +1,18 @@
-//! What the Windows and macOS backends share, the deadlines and errors of startups, the limits
-//! on what the system reports, and the gathering of samples into pieces.
+//! The Windows and macOS backends share startup deadlines, error handling, and limits on
+//! values reported by the system. Both use `Pieces` to group samples for `on_audio`.
 
 use std::time::Duration;
 
 use crate::startup::Late;
 use crate::{Error, ErrorKind};
 
-/// How long listing or opening may take, from the start.
+/// The timeout for listing devices or opening one. It applies to the entire operation.
 pub(crate) const TIMEOUT: Duration = Duration::from_secs(3);
 
-/// How long a running capture may go without audio before it fails as stalled.
+/// The time without audio before a running capture fails with `Stalled`.
 pub(crate) const STALL: Duration = Duration::from_secs(5);
 
-/// Why a startup gave no result, as an error.
+/// Converts a startup failure into an error for the operation in `doing`.
 pub(crate) fn late_error(late: Late, doing: &str) -> Error {
     let allowed = TIMEOUT.as_secs_f32();
     match late {
@@ -28,12 +28,12 @@ pub(crate) fn late_error(late: Late, doing: &str) -> Error {
     }
 }
 
-/// The error of a startup whose deadline passed between two phases.
+/// Returns an error for a startup that timed out between phases.
 pub(crate) fn too_slow() -> Error {
     Error::new(ErrorKind::Stalled, "opening the device took too long")
 }
 
-/// The error of a capture that got no audio for [`STALL`].
+/// Returns an error for a capture that received no audio for [`STALL`].
 pub(crate) fn stalled() -> Error {
     Error::new(
         ErrorKind::Stalled,
@@ -41,7 +41,6 @@ pub(crate) fn stalled() -> Error {
     )
 }
 
-/// The error of a capture that lost audio.
 pub(crate) fn overrun() -> Error {
     Error::new(
         ErrorKind::Overrun,
@@ -49,39 +48,38 @@ pub(crate) fn overrun() -> Error {
     )
 }
 
-/// The device a public id names, given its system's prefix, such as `wasapi` in
-/// `wasapi:{0.0.1.00000000}.{…}`. The prefix matches in any case, as it did in Capta 0.1.
+/// Returns the device id after the system prefix in a public id. For example, `wasapi` is
+/// the prefix in `wasapi:{0.0.1.00000000}.{…}`.
 pub(crate) fn parse_id<'a>(id: &'a str, prefix: &str) -> Option<&'a str> {
     let (host, device) = id.split_once(':')?;
     (host.eq_ignore_ascii_case(prefix) && !device.is_empty()).then_some(device)
 }
 
-/// Whether a public id names the device whose own id is `device`. The prefix matches in any
-/// case and the device's id exactly.
+/// Checks whether the public id identifies `device`. The prefix is case-insensitive but the
+/// device id must match exactly.
 pub(crate) fn names_device(id: &str, prefix: &str, device: &str) -> bool {
     parse_id(id, prefix) == Some(device)
 }
 
-/// How many frames `time` holds at `rate`, at least one.
+/// Returns the frame count for `time` at `rate` with a minimum of one frame.
 pub(crate) fn frames_in(rate: u32, time: Duration) -> usize {
     let frames = (u128::from(rate) * time.as_nanos() / 1_000_000_000).max(1);
     usize::try_from(frames).unwrap_or(usize::MAX)
 }
 
-/// The most devices a list from the system may hold. Real lists hold a few.
+/// The maximum number of devices in a list from the system.
 pub(crate) const MAX_DEVICES: usize = 4096;
 
-/// The highest rate Capta records at, in Hz.
+/// The maximum recording rate in Hz.
 pub(crate) const MAX_RATE: u32 = 384_000;
 
-/// A count the system reported, when it's at most `max`.
 #[cfg(any(test, target_os = "windows"))]
 pub(crate) fn bounded(count: u32, max: usize) -> Option<usize> {
     usize::try_from(count).ok().filter(|&count| count <= max)
 }
 
-/// The byte length of `frames` frames of `frame_bytes` each, when it's at most `limit` and
-/// `isize::MAX`, so the bytes can be a slice.
+/// Returns the size of `frames` frames at `frame_bytes` bytes per frame. Returns `None` if
+/// the size exceeds `limit` or the maximum byte length of a slice (`isize::MAX`).
 #[cfg(any(test, target_os = "windows"))]
 pub(crate) fn byte_length(frames: u32, frame_bytes: usize, limit: usize) -> Option<usize> {
     usize::try_from(frames)
@@ -90,8 +88,8 @@ pub(crate) fn byte_length(frames: u32, frame_bytes: usize, limit: usize) -> Opti
         .filter(|&length| length <= limit && length <= isize::MAX.unsigned_abs())
 }
 
-/// Calls `visit` with each index below `count` in turn, until it returns false. Before each,
-/// it checks whether the startup is over, and stops with an error once it is.
+/// Calls `visit` for each index in `0..count` until it returns false. Checks before each
+/// call and returns an error if startup has ended.
 pub(crate) fn visit(
     count: usize,
     is_over: &dyn Fn() -> bool,
@@ -108,17 +106,17 @@ pub(crate) fn visit(
     Ok(())
 }
 
-/// Why opening at a rate gave nothing.
+/// The reason an attempt to open a device at a given rate failed.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Attempt<E> {
-    /// The startup was over before a phase began.
+    /// Startup ended before the next phase could begin.
     Late,
     Failed(E),
 }
 
-/// Opens with `attempt` at `rate`, and when the system refuses the rate, at the device's own
-/// rate from `own_rate`. The startup must still be on before the first attempt, before asking
-/// for the device's rate and before the second attempt. Returns what opened and its rate.
+/// Calls `attempt` at `rate`. If the system rejects the rate, calls `own_rate` and retries
+/// at the device's rate if it's different and in range. Checks that startup is still in
+/// progress before each attempt and before the query. Returns the result and its rate.
 pub(crate) fn open_at_rate<T, E>(
     rate: u32,
     is_over: &dyn Fn() -> bool,
@@ -147,7 +145,7 @@ pub(crate) fn open_at_rate<T, E>(
     attempt(own).map(|opened| (opened, own))
 }
 
-/// Notices audio lost between buffers from the sample times they start at.
+/// A timeline that uses the start time of each buffer to detect missing samples.
 #[cfg(any(test, target_os = "macos"))]
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Timeline {
@@ -157,19 +155,19 @@ pub(crate) struct Timeline {
 
 #[cfg(any(test, target_os = "macos"))]
 impl Timeline {
-    /// A timeline that lets the start of a buffer drift from where the last one ended by up to
-    /// `tolerance` frames, and expects the next buffer at `next`, if anywhere.
+    /// Resumes the timeline with `next` as the expected start of the next buffer if known.
+    /// Allows up to `tolerance` frames of drift from the end of the previous buffer.
     pub(crate) fn resume(next: Option<f64>, tolerance: f64) -> Timeline {
         Timeline { next, tolerance }
     }
 
-    /// Where the next buffer should start.
     pub(crate) fn next(&self) -> Option<f64> {
         self.next
     }
 
-    /// Takes the sample time a buffer of `frames` starts at. Returns false when frames went
-    /// missing between the last buffer and this one. A timeline that goes back starts over.
+    /// Updates the timeline for a buffer of `frames` starting at sample time `start`.
+    /// Returns false if there's a gap after the last buffer. A backward jump in time
+    /// restarts the timeline.
     pub(crate) fn follows(&mut self, start: f64, frames: usize) -> bool {
         let follows = self.next.is_none_or(|next| start <= next + self.tolerance);
         self.next = Some(start + frames as f64);
@@ -177,12 +175,12 @@ impl Timeline {
     }
 }
 
-/// A queue of samples from one thread to another that takes no lock and, once made, allocates
-/// nothing. One thread pushes and one thread pops.
+/// A sample queue with one producer thread and one consumer thread. It takes no locks and
+/// allocates nothing after construction.
 #[cfg(any(test, target_os = "macos"))]
 pub(crate) struct Ring {
     slots: Box<[std::sync::atomic::AtomicU32]>,
-    /// How many samples were ever pushed, and popped.
+    /// The running totals of samples pushed and popped.
     pushed: std::sync::atomic::AtomicUsize,
     popped: std::sync::atomic::AtomicUsize,
 }
@@ -198,7 +196,8 @@ impl Ring {
         }
     }
 
-    /// Adds all of `samples`, or none of them when they don't fit. Returns whether they did.
+    /// Adds all of `samples` and returns true if they fit. Otherwise returns false without
+    /// adding any samples.
     pub(crate) fn push(&self, samples: impl ExactSizeIterator<Item = f32>) -> bool {
         use std::sync::atomic::Ordering;
         let pushed = self.pushed.load(Ordering::Relaxed);
@@ -217,7 +216,7 @@ impl Ring {
         true
     }
 
-    /// Moves every sample pushed so far to `out`.
+    /// Moves all queued samples into `out`.
     pub(crate) fn pop_into(&self, out: &mut Vec<f32>) {
         use std::sync::atomic::Ordering;
         let popped = self.popped.load(Ordering::Relaxed);
@@ -231,7 +230,7 @@ impl Ring {
     }
 }
 
-/// Gathers samples into pieces of one length, for `on_audio`.
+/// A buffer that groups samples into fixed-length pieces for `on_audio`.
 pub(crate) struct Pieces {
     length: usize,
     samples: Vec<f32>,
@@ -250,7 +249,7 @@ impl Pieces {
         self.samples.extend(samples);
     }
 
-    /// Hands each whole piece to `deliver` while it returns true, and keeps the rest.
+    /// Calls `deliver` for each complete piece until it returns false. Keeps the rest.
     pub(crate) fn deliver(&mut self, mut deliver: impl FnMut(&[f32]) -> bool) {
         let mut used = 0;
         for piece in self.samples.chunks_exact(self.length) {
@@ -328,7 +327,7 @@ mod tests {
         let mut timeline = Timeline::resume(None, 2.0);
         assert!(timeline.follows(1_000.0, 320));
         assert!(timeline.follows(1_320.0, 320));
-        // A little drift, as from resampling.
+        // Resampling can cause this much drift.
         assert!(timeline.follows(1_641.5, 320));
         assert!(!timeline.follows(2_600.0, 320), "a gap of 640 frames");
         assert!(timeline.follows(2_920.0, 320));
@@ -349,7 +348,7 @@ mod tests {
         );
         ring.pop_into(&mut out);
         assert_eq!(out, [1.0, 2.0, 3.0]);
-        // Around the end of the slots.
+        // Wrap around the end of the ring.
         assert!(ring.push([4.0, 5.0, 6.0, 7.0].into_iter()));
         ring.pop_into(&mut out);
         assert_eq!(out, [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0]);
@@ -399,10 +398,10 @@ mod tests {
         assert_eq!(byte_length(262_144, 4, 1 << 20), Some(1 << 20));
         assert_eq!(byte_length(262_145, 4, 1 << 20), None);
         assert_eq!(byte_length(u32::MAX, 4, usize::MAX), {
-            // On 64-bit systems the length fits a slice, on 32-bit ones it overflows.
+            // The length fits a slice on 64-bit systems but overflows on 32-bit systems.
             (u32::MAX as u64 * 4 <= isize::MAX as u64).then(|| u32::MAX as usize * 4)
         });
-        // The most a slice may hold on a 32-bit system, i32::MAX bytes.
+        // On a 32-bit system a slice holds at most i32::MAX bytes.
         let limit = i32::MAX as usize;
         assert_eq!(byte_length(0x1FFF_FFFF, 4, limit), Some(0x7FFF_FFFC));
         assert_eq!(byte_length(0x2000_0000, 4, limit), None);
@@ -414,7 +413,7 @@ mod tests {
         let mut visited = Vec::new();
         let result = visit(3, &|| over.get(), |index| {
             visited.push(index);
-            // The first device took until after the deadline.
+            // Reading the first device took longer than the deadline allowed.
             over.set(true);
             Ok(true)
         });
@@ -432,8 +431,8 @@ mod tests {
 
     type Opening = Result<(u32, u32), Attempt<&'static str>>;
 
-    /// An opening that records its calls, refuses the rates in `refused` and reports
-    /// `own_rate` as the device's rate.
+    /// Simulates opening a device and records the calls. The device rejects the rates in
+    /// `refused` and reports `own_rate` as its sample rate.
     fn open_with(
         rate: u32,
         refused: &[u32],

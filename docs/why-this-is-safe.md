@@ -1,194 +1,200 @@
 # Why this is safe
 
-Capta's `unsafe` code calls the operating system on Windows and macOS, and does nothing else.
-It lives in two files, `src/wasapi/com.rs` and `src/coreaudio/ffi.rs`, behind safe wrappers
-that the rest of the crate uses. On Linux the crate has no `unsafe` code and forbids it.
+Capta uses `unsafe` only to call the operating system on Windows and macOS. All `unsafe` code
+lives in `src/wasapi/com.rs` and `src/coreaudio/ffi.rs`. The rest of the crate uses the safe
+wrappers in those files. On Linux the crate forbids `unsafe` code.
 
-The crate denies `unsafe_op_in_unsafe_fn`, and Clippy's `undocumented_unsafe_blocks` and
-`multiple_unsafe_ops_per_block` are on, so every block holds one unsafe operation with a
-`// SAFETY:` comment above it. This page lists every block, by file and function, with the
-contract it relies on. Where several blocks rest on the same argument, it's made once at the
-top of the file's section.
+Each `unsafe` block contains one unsafe operation. A `// SAFETY:` comment above it explains
+why the operation is sound. The crate denies `unsafe_op_in_unsafe_fn` and enables Clippy's
+`undocumented_unsafe_blocks` and `multiple_unsafe_ops_per_block` lints.
 
 ## What every call relies on
 
-- Each function, interface and structure is declared by hand from the system's SDK headers,
-  with the headers' calling convention (`extern "system"` on Windows, which is `stdcall` on
-  32-bit x86, and `extern "C"` on macOS). The tests `layouts_match_the_headers` check the size
-  of every structure and the offset of every field against the headers, and the place of every
-  method in every vtable, on the system it's for.
-- A call's out-values are used only after its status says it succeeded. A failure becomes an
-  `Error`, and what the call might have left in an out-pointer is ignored.
-- Everything the system hands back is checked before use. Counts and sizes have limits of
-  their own, independent of anything else the system reports, and are compared with the room
-  they describe. Strings are read up to a limit. A reply that doesn't fit is an error, never a
-  panic or an allocation of what the system claims.
-- A structure whose other fields the system may leave unwritten, an Audio Queue buffer or
-  time stamp, is read field by field through raw pointers, and only the fields the system's
-  documentation says it sets. A structure the system fills whole, such as the `WAVEFORMATEX`
-  from `GetMixFormat`, is read whole.
-- No callback Capta gives the system can unwind. The one callback, macOS's buffer callback, is
-  `extern "C"`, so a panic in it would abort rather than unwind into the system, and it has no
-  code that panics.
+- Capta declares functions, interfaces, and structures by hand from the system SDK headers.
+  It uses `extern "system"` on Windows (`stdcall` on 32-bit x86) and `extern "C"` on macOS.
+  The `layouts_match_the_headers` tests check structure sizes and field offsets against
+  the headers for each platform. On Windows they cover selected fields and also check
+  method positions in the vtables.
+- Capta checks the return status before using any output. On failure it reports an `Error`
+  and ignores anything the call may have written through an output pointer.
+- Capta checks all data from the system before use. It compares counts and sizes with both
+  the available space and limits independent of the system's other responses. String reads
+  also have a limit. For malformed responses Capta returns an error instead of panicking or
+  allocating memory based on an unchecked size.
+- The system can leave fields of an Audio Queue buffer or timestamp uninitialized. Capta uses
+  raw pointers to read only the fields the system guarantees it sets. It reads a whole
+  structure only if the system fills it in full, as `GetMixFormat` does for `WAVEFORMATEX`.
+- The macOS buffer callback is the only callback Capta passes to the system. It has no code
+  that can panic. Even if it did panic, `extern "C"` would abort the process rather than let
+  the panic unwind into the system.
 
 ## Windows, `src/wasapi/com.rs`
 
 ### Threads and apartments
 
-Every interface pointer is made and used on one thread, the startup thread of `devices()` or a
-capture's thread, after it enters COM's multithreaded apartment with `Apartment::enter`. The
-wrappers hold `NonNull` pointers and a `PhantomData<&Apartment>`, so they're neither `Send` nor
-`Sync`, and the compiler keeps every one from outliving the `Apartment`, whose drop calls
-`CoUninitialize`. The interfaces Capta uses are free-threaded objects of the audio service, so
-calling them from the thread that made them is always allowed.
+The startup thread for `devices()` or the capture thread calls `Apartment::enter` to enter
+COM's multithreaded apartment. The same thread then creates and uses each interface pointer.
+The audio service exposes free-threaded objects, so the thread that created them can always
+call their methods.
 
-The one value that crosses threads is `Event`, a kernel event handle in an `OwnedHandle`, which
-any thread may set or wait on. Only Capta's own threads use it, to end the capture thread's
-pause when the `Capture` handle drops. The audio engine never sees it, so its lifetime matters
-only to Capta, and each `OwnedHandle` closes its own handle once.
+The wrappers store `NonNull` pointers and `PhantomData<&Apartment>`. They're neither `Send`
+nor `Sync` and can't outlive the `Apartment`. Dropping the `Apartment` calls `CoUninitialize`.
+
+Only `Event` crosses threads. It wraps a kernel event handle in an `OwnedHandle`. Any thread
+can signal the event or wait on it. Capta signals it when `Capture` drops to wake the capture
+thread. The audio engine never receives the event, so only Capta's threads depend on its
+lifetime. Each `OwnedHandle` closes its own handle once.
 
 ### Interface pointers and their references
 
-An interface pointer is a pointer to an object whose first field points to its vtable. A COM
-method that returns an interface through an out-pointer leaves it with one reference for the
-caller (AddRef'd), and null on failure. `Object::from_raw` takes that reference over, and
-`Object`'s drop gives it back once with `Release`. Each vtable struct lists the interface's
-methods in the header's order, up to the last one Capta calls, so it's a prefix of the real
-vtable. Methods Capta doesn't call are `usize` slots, the size of a function pointer.
+An interface pointer points to a COM object. The first field of the object points to its
+vtable. Each Rust vtable struct lists the methods in header order through the last one Capta
+calls. The struct therefore matches a prefix of the actual vtable. Each unused method takes
+one `usize` slot. A `usize` has the same size as a function pointer.
 
-A method call reads its function pointer from the vtable in safe code and calls it in one
-unsafe block. That call is sound when `this` is a live object of the interface, which holds
-while the wrapper does, and every pointer argument is valid for the call, which holds because
-each points to a local, a `static` or memory the wrapper owns.
+When a COM method returns an interface through an output pointer, the caller owns one
+reference (`AddRef`). On failure the pointer is null. `Object::from_raw` takes ownership of
+the reference and `Object` calls `Release` once on drop.
+
+Safe code reads the function pointer from the vtable. The call itself needs one `unsafe`
+block. The wrapper keeps `this` alive as an instance of the expected interface. Each pointer
+argument is valid for the call because it points to a local variable, a `static`, or memory
+owned by the wrapper.
 
 ### The blocks
 
 | Function | Call | Why it's sound |
 |---|---|---|
-| `Apartment::enter` | `CoInitializeEx(NULL, COINIT_MULTITHREADED)` | Takes a reserved null pointer and a flag, from any thread. A success, `S_OK` or `S_FALSE`, is balanced by `CoUninitialize` in the drop. A failure, such as `RPC_E_CHANGED_MODE`, makes no `Apartment`, so nothing balances it. |
-| `Apartment::enumerator` | `CoCreateInstance(CLSID_MMDeviceEnumerator, …, IID_IMMDeviceEnumerator)` | The class and interface ids are `static`s, there's no outer object, and the out-pointer is a local. The thread is in the apartment while `self` lives. |
-| `Apartment::enumerator` | `Object::from_raw` | On success the result is an `IMMDeviceEnumerator` pointer with a reference for the caller, which `from_raw` takes over. |
-| `Drop for Apartment` | `CoUninitialize()` | Balances the successful `CoInitializeEx`, on the same thread since `Apartment` isn't `Send`. Every interface wrapper borrows the apartment, so all were released first. |
-| `Object::from_raw` (an `unsafe fn`) | Reads the vtable pointer, `this.cast::<*mut V>().read()` | The caller promises a live COM object of interface `V`. Its first field is the vtable pointer, aligned and readable. A null `this` returns an error before the read. |
-| `Object::vtbl` | `self.vtbl.as_ref()` | A COM object's vtable stays valid and unchanged while the object lives, and the wrapper holds a reference until dropped. The returned reference borrows the wrapper. |
-| `Drop for Object` | `Release(this)` | The wrapper owns one reference, given back once. |
-| `Enumerator::default_capture` | `IMMDeviceEnumerator::GetDefaultAudioEndpoint(eCapture, eConsole, &device)` | Valid flow and role values and a local out-pointer. `E_NOTFOUND`, no capture device, is an answer, not an error. |
-| `Enumerator::default_capture` | `Object::from_raw` | On success, an `IMMDevice` with a reference for the caller. |
-| `Enumerator::active_captures` | `IMMDeviceEnumerator::EnumAudioEndpoints(eCapture, DEVICE_STATE_ACTIVE, &collection)` | As above, with a valid state mask. |
-| `Enumerator::active_captures` | `Object::from_raw` | On success, an `IMMDeviceCollection` with a reference for the caller. |
-| `Captures::count` | `IMMDeviceCollection::GetCount(&count)` | A local out-value. The caller refuses a count above 4096 before it reads any item, so the count never sizes an allocation or a loop. |
-| `Captures::get` | `IMMDeviceCollection::Item(index, &device)` | The out-pointer is a local. The caller passes indices below the bounded count, and an index past the end would be an error the call returns, not undefined behaviour. A failed item fails the listing rather than being read. |
-| `Captures::get` | `Object::from_raw` | On success, an `IMMDevice` with a reference for the caller. |
-| `Endpoint::id` | `IMMDevice::GetId(&text)` | A local out-pointer. On success it holds a null-terminated string allocated with `CoTaskMemAlloc`, which `TaskMemory` frees after the read. |
-| `Endpoint::id` | `read_wide(text)` | The string from `GetId` is null-terminated and stays allocated until `TaskMemory` drops, after the read. |
-| `Endpoint::name` | `IMMDevice::OpenPropertyStore(STGM_READ, &store)` | A valid access mode and a local out-pointer. |
-| `Endpoint::name` | `Object::from_raw` | On success, an `IPropertyStore` with a reference for the caller. |
-| `Endpoint::activate_client` | `IMMDevice::Activate(IID_IAudioClient, CLSCTX_ALL, NULL, &client)` | The interface id is a `static`, and `IAudioClient` takes no activation parameters, so null is allowed. |
-| `Endpoint::activate_client` | `Object::from_raw` | On success, an `IAudioClient` with a reference for the caller. |
-| `text_property` | `IPropertyStore::GetValue(key, &value)` | The key is a `static` and `value` an empty `PROPVARIANT` for the store to fill. Whatever it holds is cleared by `PropVariant`'s drop. |
-| `PropVariant::text` | Reads the union field `value.text` | Done only when `vt` is `VT_LPWSTR`, the type whose payload is that pointer. |
-| `PropVariant::text` | `read_wide(text)` | A `VT_LPWSTR` value owns its null-terminated string until it's cleared, which happens when `self` drops, after the read. |
-| `Drop for PropVariant` | `PropVariantClear(self)` | `self` is a valid `PROPVARIANT`, empty or filled by the system. Clearing frees what it holds and leaves it empty, and an empty one needs nothing. |
-| `Drop for TaskMemory` | `CoTaskMemFree(memory)` | The memory came from `GetId` or `GetMixFormat`, whose contracts hand it to the caller to free with `CoTaskMemFree`, and the wrapper frees it once. |
-| `read_wide` (an `unsafe fn`) | `unit.read_unaligned()` | The caller promises a null-terminated UTF-16 string. The loop stops at the terminator or after 32 Ki units, so each read lies within the string. The pointer is formed with `wrapping_add`, so forming it is never undefined, and the read doesn't need alignment. |
-| `AudioClient::initialize` | `IAudioClient::Initialize(SHARED, AUTOCONVERTPCM \| SRC_DEFAULT_QUALITY, 2 s, 0, &format, NULL)` | Every call takes its arguments from `SharedCapture`, so every attempt opens the same mode. `format` is a packed `WAVEFORMATEX` for one channel of floats, valid during the call. The stream is shared and polled, without `EVENTCALLBACK`, the mode in which Initialize documents a buffer duration of the client's choosing and requires a periodicity of 0, and Microsoft's capture example uses. A null session joins the default one. A refused format is an error the caller handles by making a new client. |
-| `AudioClient::mix_rate` | `IAudioClient::GetMixFormat(&format)` | A local out-pointer. On success it points to a `WAVEFORMATEX`, or a larger structure that begins with one, allocated with `CoTaskMemAlloc`. |
-| `AudioClient::mix_rate` | `format.read()` | The memory holds at least a `WAVEFORMATEX`, and the struct is packed, so any address is aligned for it. `TaskMemory` frees it after the read. |
-| `AudioClient::buffer_frames` | `IAudioClient::GetBufferSize(&frames)` | A local out-value, on an initialized client. The caller refuses 0 and more than 1,536,000 frames, 4 s at the highest rate. |
-| `AudioClient::capture_client` | `IAudioClient::GetService(IID_IAudioCaptureClient, &capture)` | A `static` interface id and a local out-pointer, on an initialized client. |
-| `AudioClient::capture_client` | `Object::from_raw` | On success, an `IAudioCaptureClient` with a reference for the caller. |
-| `AudioClient::start` | `IAudioClient::Start()` | An initialized client. |
-| `AudioClient::stop` | `IAudioClient::Stop()` | A live client. Stopping a stopped client is allowed and returns `S_FALSE`. |
-| `CaptureClient::next_packet_frames` | `IAudioCaptureClient::GetNextPacketSize(&frames)` | A local out-value. |
-| `CaptureClient::read_packet` | `IAudioCaptureClient::GetBuffer(&data, &frames, &flags, NULL, NULL)` | Three local out-values, and the two positions are optional. `AUDCLNT_S_BUFFER_EMPTY` means no packet, and nothing is read. |
-| `CaptureClient::read_packet` | `slice::from_raw_parts(data, length)` | Made only when `data` isn't null, `frames` is at most the engine buffer's bounded size, and `byte_length` finds `frames × 4` without overflow, within 6,144,000 bytes and within `isize::MAX`, as a slice requires on 32-bit systems too. The engine keeps those bytes, frames of the client's mono float format, unchanged until `ReleaseBuffer`. The slice goes to a closure that can't keep it, since its lifetime is the closure's own, and `ReleaseBuffer` runs only after the closure returns. |
-| `CaptureClient::read_packet` | `IAudioCaptureClient::ReleaseBuffer(released)` | Releases the packet's frames, or 0 for a packet that couldn't be read, which the API allows. |
-| `Event::new` | `CreateEventW(NULL, FALSE, FALSE, NULL)` | Default security, auto-reset, not set, unnamed. A null result is an error, read from `GetLastError`. |
-| `Event::new` | `OwnedHandle::from_raw_handle(handle)` | The handle is new, open and owned by nothing else, and an event needs only `CloseHandle`, which `OwnedHandle` does. |
-| `Event::set` | `SetEvent(handle)` | The handle is open while `self` lives. Setting an event from any thread is allowed. |
-| `Event::wait` | `WaitForSingleObject(handle, milliseconds)` | The handle is open while `self` lives, and the timeout is finite, below `INFINITE`. |
+| `Apartment::enter` | `CoInitializeEx(NULL, COINIT_MULTITHREADED)` | Any thread can pass the reserved null pointer and a flag. On success (`S_OK` or `S_FALSE`), dropping the apartment calls `CoUninitialize`. On failure (for example `RPC_E_CHANGED_MODE`), Capta creates no `Apartment` and skips `CoUninitialize`. |
+| `Apartment::enumerator` | `CoCreateInstance(CLSID_MMDeviceEnumerator, …, IID_IMMDeviceEnumerator)` | The class and interface ids are `static`s. There is no outer object. The output pointer points to a local variable. The thread stays in the apartment while `self` lives. |
+| `Apartment::enumerator` | `Object::from_raw` | On success `from_raw` takes ownership of the caller's reference to the `IMMDeviceEnumerator`. |
+| `Drop for Apartment` | `CoUninitialize()` | This balances the successful `CoInitializeEx` on the same thread because `Apartment` isn't `Send`. Every interface wrapper borrows the apartment, so all interfaces have already been released. |
+| `Object::from_raw` (an `unsafe fn`) | Reads the vtable pointer, `this.cast::<*mut V>().read()` | A null `this` returns an error before the read. Otherwise the caller guarantees a live COM object of interface `V`. The first field holds an aligned, readable vtable pointer. |
+| `Object::vtbl` | `self.vtbl.as_ref()` | A COM object's vtable stays valid and unchanged while the object lives. The wrapper holds a reference until drop. The returned reference borrows the wrapper. |
+| `Drop for Object` | `Release(this)` | The wrapper releases its one reference exactly once. |
+| `Enumerator::default_capture` | `IMMDeviceEnumerator::GetDefaultAudioEndpoint(eCapture, eConsole, &device)` | The flow and role are valid. The call writes to a local variable. Capta treats `E_NOTFOUND` as the absence of a capture device rather than an error. |
+| `Enumerator::default_capture` | `Object::from_raw` | On success the caller owns one reference to an `IMMDevice`. |
+| `Enumerator::active_captures` | `IMMDeviceEnumerator::EnumAudioEndpoints(eCapture, DEVICE_STATE_ACTIVE, &collection)` | The flow and state mask are valid. The call writes to a local variable. |
+| `Enumerator::active_captures` | `Object::from_raw` | On success the caller owns one reference to an `IMMDeviceCollection`. |
+| `Captures::count` | `IMMDeviceCollection::GetCount(&count)` | The call writes to a local variable. The caller rejects counts above 4096 before reading any items. No unchecked count determines an allocation size or loop bound. |
+| `Captures::get` | `IMMDeviceCollection::Item(index, &device)` | The call writes to a local variable. The caller passes indices below the checked count. An out-of-range index returns an error rather than causing undefined behaviour. If `Item` fails, the listing fails without reading the result. |
+| `Captures::get` | `Object::from_raw` | On success the caller owns one reference to an `IMMDevice`. |
+| `Endpoint::id` | `IMMDevice::GetId(&text)` | On success the local pointer holds the address of a null-terminated string allocated with `CoTaskMemAlloc`. `TaskMemory` frees it after the read. |
+| `Endpoint::id` | `read_wide(text)` | The null-terminated string from `GetId` stays allocated until `TaskMemory` drops after the read. |
+| `Endpoint::name` | `IMMDevice::OpenPropertyStore(STGM_READ, &store)` | The access mode is valid and the call writes to a local variable. |
+| `Endpoint::name` | `Object::from_raw` | On success the caller owns one reference to an `IPropertyStore`. |
+| `Endpoint::activate_client` | `IMMDevice::Activate(IID_IAudioClient, CLSCTX_ALL, NULL, &client)` | The interface id is a `static`. `IAudioClient` takes no activation parameters, so a null pointer is valid. |
+| `Endpoint::activate_client` | `Object::from_raw` | On success the caller owns one reference to an `IAudioClient`. |
+| `text_property` | `IPropertyStore::GetValue(key, &value)` | The key is a `static`. The store receives an empty `PROPVARIANT` to fill. Dropping `PropVariant` clears the contents. |
+| `PropVariant::text` | Reads the union field `value.text` | Capta reads the pointer only when `vt` is `VT_LPWSTR` and the union holds a string pointer. |
+| `PropVariant::text` | `read_wide(text)` | A `VT_LPWSTR` value owns its null-terminated string until `self` drops and clears the value after the read. |
+| `Drop for PropVariant` | `PropVariantClear(self)` | `self` is a valid `PROPVARIANT`. Clearing it frees any contents the system supplied and leaves it empty. An empty value needs no cleanup. |
+| `Drop for TaskMemory` | `CoTaskMemFree(memory)` | `GetId` and `GetMixFormat` require the caller to free the returned memory with `CoTaskMemFree`. The wrapper does this once. |
+| `read_wide` (an `unsafe fn`) | `unit.read_unaligned()` | The caller guarantees a null-terminated UTF-16 string. The loop stops at the terminator or after 32 Ki code units, so every read stays within the string. `wrapping_add` makes the pointer arithmetic well-defined. The read requires no alignment. |
+| `AudioClient::initialize` | `IAudioClient::Initialize(SHARED, AUTOCONVERTPCM \| SRC_DEFAULT_QUALITY, 2 s, 0, &format, NULL)` | `SharedCapture` supplies the arguments so every attempt uses the same mode. The packed `WAVEFORMATEX` describes mono floats and stays valid throughout the call. The client polls a shared stream without `EVENTCALLBACK`, as in [Microsoft's capture example](https://learn.microsoft.com/en-us/windows/win32/coreaudio/capturing-a-stream). In this mode `Initialize` lets the client choose the buffer duration and requires a periodicity of 0. A null session selects the default session. If the system rejects the format, the caller retries with a new client. |
+| `AudioClient::mix_rate` | `IAudioClient::GetMixFormat(&format)` | On success the local pointer points to memory allocated with `CoTaskMemAlloc`. It holds a `WAVEFORMATEX` or a larger structure that starts with one. |
+| `AudioClient::mix_rate` | `format.read()` | The allocation holds at least a `WAVEFORMATEX`. The struct is packed, so any address satisfies its alignment. `TaskMemory` frees the memory after the read. |
+| `AudioClient::buffer_frames` | `IAudioClient::GetBufferSize(&frames)` | The initialized client writes to a local variable. The caller rejects 0 and counts above 1,536,000 frames (4 s at the highest rate). |
+| `AudioClient::capture_client` | `IAudioClient::GetService(IID_IAudioCaptureClient, &capture)` | The initialized client receives a `static` interface id and writes to a local variable. |
+| `AudioClient::capture_client` | `Object::from_raw` | On success the caller owns one reference to an `IAudioCaptureClient`. |
+| `AudioClient::start` | `IAudioClient::Start()` | The client is initialized. |
+| `AudioClient::stop` | `IAudioClient::Stop()` | The client is live. Stopping a stopped client is valid and returns `S_FALSE`. |
+| `CaptureClient::next_packet_frames` | `IAudioCaptureClient::GetNextPacketSize(&frames)` | The call writes to a local variable. |
+| `CaptureClient::read_packet` | `IAudioCaptureClient::GetBuffer(&data, &frames, &flags, NULL, NULL)` | The call writes to three local variables. Both positions are optional. If the call returns `AUDCLNT_S_BUFFER_EMPTY`, there's no packet to read. |
+| `CaptureClient::read_packet` | `slice::from_raw_parts(data, length)` | Capta checks that `data` is non-null and `frames` fits in the bounded engine buffer. `byte_length` checks `frames × 4` for overflow and limits the result to both 6,144,000 bytes and `isize::MAX`. The latter bound applies to slices even on 32-bit systems. The engine keeps the client's mono float samples unchanged until `ReleaseBuffer`. The slice lives only for the closure call, so the closure can't retain it. Capta calls `ReleaseBuffer` after the closure returns. |
+| `CaptureClient::read_packet` | `IAudioCaptureClient::ReleaseBuffer(released)` | Capta releases all frames in the packet or passes 0 if it couldn't read the packet. The API allows both. |
+| `Event::new` | `CreateEventW(NULL, FALSE, FALSE, NULL)` | The unnamed auto-reset event starts unsignalled and uses default security. A null result indicates failure. `GetLastError` supplies the error code. |
+| `Event::new` | `OwnedHandle::from_raw_handle(handle)` | The handle is new and open. Nothing else owns it. Dropping `OwnedHandle` calls `CloseHandle`. The event needs no other cleanup. |
+| `Event::set` | `SetEvent(handle)` | The handle stays open while `self` lives. Any thread may signal the event. |
+| `Event::wait` | `WaitForSingleObject(handle, milliseconds)` | The handle stays open while `self` lives. The timeout is finite and below `INFINITE`. |
 
-The two `unsafe extern "system"` blocks declare ole32.dll's and kernel32.dll's functions. They
-link by name through raw-dylib, so no import library is involved.
+The two `unsafe extern "system"` blocks declare functions from ole32.dll and kernel32.dll.
+The linker binds them by name through `raw-dylib` without an import library.
 
 ## macOS, `src/coreaudio/ffi.rs`
 
 ### Threads
 
-All of the HAL property calls and every Audio Queue call except the buffer callback run on
-the startup thread of `devices()` or on a capture's thread. The HAL's property functions may
-be called from any thread. A `Queue` is made, started and disposed of on the capture thread,
-and it isn't `Send`, so it can't move to another.
+Any thread may call the HAL property functions. Capta calls them on the startup thread for
+`devices()` or on the capture thread. All Audio Queue calls except the buffer callback run
+on these threads too. The capture thread creates, starts, and disposes of the `Queue`. A
+`Queue` isn't `Send`, so it can't move to another thread.
 
-The queue is made with a null run loop, so Audio Toolbox calls `on_buffer` on a thread of its
-own. That's the only code of Capta's that runs on one of Core Audio's threads. It takes no
-lock, allocates nothing, and calls nothing but `AudioQueueEnqueueBuffer`, which the Audio Queue
-Services guide calls from the callback to give the buffer back. It shares the `Inbox` with the
-capture thread, and everything in the inbox changes through atomics. The capture thread
-doesn't wait for the callback, it looks at the ring every 5 ms, so the callback never has to
-wake anything.
+Capta passes a null run loop when creating the queue. Audio Toolbox then calls `on_buffer`
+on its own thread. This callback is the only Capta code that runs on a Core Audio thread.
+It takes no locks, allocates nothing, and calls only `AudioQueueEnqueueBuffer` to return
+the buffer. The [callback in Apple's guide][recording] returns buffers the same way.
 
-The ring in the inbox is safe code with one consumer, the capture thread, and it must have
-one producer at a time. Apple's documentation says the queue calls back on "one of the audio
-queue's internal threads" without saying that two callbacks never overlap, so Capta enforces
-it. A callback takes the inbox's `taking` flag with an atomic swap before it pushes and gives
-it back after, with acquire and release ordering, so callbacks on different threads see each
-other's pushes. A callback that finds the flag taken pushes nothing and ends the capture with
-`Protocol`, so overlapping callbacks can't interleave samples unnoticed.
+[recording]: https://developer.apple.com/library/archive/documentation/MusicAudio/Conceptual/AudioQueueProgrammingGuide/AQRecord/RecordingAudio.html
+
+The callback and the capture thread share an `Inbox`. All updates use atomics. The capture
+thread polls the ring every 5 ms instead of waiting for the callback, so the callback never
+needs to wake it.
+
+The ring uses safe Rust and has one consumer (the capture thread). It requires a single
+producer at a time. Apple's documentation says the queue calls back on "one of the audio
+queue's internal threads" but doesn't rule out overlapping callbacks.
+
+Before pushing samples, a callback sets the `taking` flag with an atomic swap. If the flag
+was already set, the callback pushes nothing and the capture ends with `Protocol`. This
+prevents overlapping callbacks from silently interleaving samples. The swap uses acquire
+ordering and the callback clears the flag with release ordering after the push. Each
+callback therefore sees earlier pushes even if it runs on a different thread.
 
 ### The inbox's lifetime
 
 `Queue` holds the inbox in an `Arc` and passes `Arc::as_ptr` to `AudioQueueNewInput` as the
-callback's user data. The `Arc` is a field of `Queue`, and fields drop after `Drop::drop` has
-run, so the inbox outlives the call to `AudioQueueDispose(queue, true)` in that drop.
-AudioQueue.h says that once `AudioQueueDispose` returns, the queue no longer invokes any
-callbacks, except when it's called from a callback, and it's called on the capture thread,
-never from one. So no callback can use the inbox after it's freed. An `Arc` rather than a
-`Box` keeps the pointer valid while the `Queue` moves, since a moved `Box` would claim unique
-access to memory the callback reads.
+callback's user data. Using an `Arc` keeps the pointer valid when the `Queue` moves. Moving
+a `Box` instead would claim exclusive access to memory the callback reads.
+
+Rust drops the `Arc` field after `Drop::drop` returns, so the inbox outlives the call to
+`AudioQueueDispose(queue, true)`. According to AudioQueue.h, no callbacks run after that
+call returns unless it was made from a callback. Capta disposes of the queue on the capture
+thread, never in a callback. No callback can use the inbox after it's freed.
 
 ### The blocks
 
 | Function | Call | Why it's sound |
 |---|---|---|
-| `property` | `AudioObjectGetPropertyData(object, &address, 0, NULL, &size, &value)` | `address` is a local with a valid selector, scope and element, there's no qualifier, and `value` is a `T` with `size` bytes of room. The call writes at most `size` bytes and sets `size` to what it wrote. `T` is `u32`, `f64` or a pointer, for which any bit pattern is valid, and a size other than `size_of::<T>()` is an error. A bad object id is an error status, not undefined behaviour. |
-| `property_size` | `AudioObjectGetPropertyDataSize(object, &address, 0, NULL, &size)` | A local address and out-value, no qualifier. |
-| `devices` | `AudioObjectGetPropertyData(system, devices, …, &size, devices.as_mut_ptr())` | The vector holds `count` ids, `size` bytes, and the call writes at most `size`. The size from `AudioObjectGetPropertyDataSize` must be a whole number of ids and at most 4096 of them before anything is allocated, and the size written must be within what was given. |
-| `copied_string` | `CfString::from_owned(string)` | AudioHardware.h says the caller releases the CFString that the UID and name properties return, so the reference is the caller's to take over. A null result is an error. |
-| `CfString::new` | `CFStringCreateWithBytes(NULL, text, length, UTF8, false)` | `text` is `length` bytes of UTF-8 that the call copies, and the null allocator is the default one. A null result is an error. |
+| `property` | `AudioObjectGetPropertyData(object, &address, 0, NULL, &size, &value)` | The local `address` has a valid selector, scope, and element. There is no qualifier. The local `value` has room for `size` bytes. The call writes at most that many and updates `size` with the byte count. Each possible `T` (`u32`, `f64`, or a pointer) accepts any bit pattern. Capta rejects sizes other than `size_of::<T>()`. An invalid object id returns an error rather than causing undefined behaviour. |
+| `property_size` | `AudioObjectGetPropertyDataSize(object, &address, 0, NULL, &size)` | The address and output size are local variables. There is no qualifier. |
+| `devices` | `AudioObjectGetPropertyData(system, devices, …, &size, devices.as_mut_ptr())` | Before allocation Capta checks that `AudioObjectGetPropertyDataSize` returned space for a whole number of ids up to 4096. The vector holds `count` ids in `size` bytes. The call writes at most `size` bytes. Capta checks that the reported byte count fits the allocation. |
+| `copied_string` | `CfString::from_owned(string)` | AudioHardware.h requires the caller to release the CFString returned by the UID and name properties. The caller therefore owns the reference. A null result is an error. |
+| `CfString::new` | `CFStringCreateWithBytes(NULL, text, length, UTF8, false)` | The call copies `length` bytes of UTF-8 from `text`. A null allocator selects the default allocator. A null result is an error. |
 | `CfString::new` | `CfString::from_owned(string)` | `CFStringCreateWithBytes` follows Core Foundation's create rule, so the caller owns the reference. |
 | `CfString::text` | `CFStringGetLength(string)` | `self` holds a reference to a live CFString. |
-| `CfString::text` | `CFStringGetMaximumSizeForEncoding(length, UTF8)` | A computation on a length that touches no memory. It returns `kCFNotFound` on overflow, which the conversion to `usize` refuses. |
-| `CfString::text` | `CFStringGetCString(string, bytes, size, UTF8)` | `bytes` has `size` bytes of room, at most 64 KiB, and the call writes at most that, the string and a terminating NUL, or fails. The text is read up to the first NUL, and must be UTF-8. |
-| `Drop for CfString` | `CFRelease(string)` | `self` owns one reference, given back once. |
-| `on_buffer` | `&*user.cast::<Inbox>()` | `user` is `Arc::as_ptr` of the inbox, alive until after the queue is disposed of, as argued above. The reference is shared, the inbox is `Sync`, and nothing makes a `&mut` to it. |
-| `on_buffer` | `read_filled(buffer)` | The queue hands the callback one of its own buffers, made by `AudioQueueAllocateBuffer`, which sets its capacity and data pointer, and the queue sets the byte size when it fills it. Nothing writes those until the buffer is enqueued again at the end of the callback. A null buffer returns early. |
-| `read_filled` (an `unsafe fn`) | Reads `mAudioDataBytesCapacity` through a raw pointer | The caller promises the field is initialized. Its pointer is the buffer's address plus the field's `offset_of!` in the `repr(C)` struct, so it's inside the buffer and aligned for a `u32`. No reference to the struct is made, and the packet-description fields and `mUserData`, which Apple documents only for buffers with packet descriptions or as the caller's own, are never read. Miri runs `a_filled_buffer_is_read_without_its_unset_fields` on macOS, where only these three fields are written. |
-| `read_filled` | Reads `mAudioData` | As above, for the pointer field, aligned for a pointer. |
-| `read_filled` | Reads `mAudioDataByteSize` | As above, for the byte size. |
-| `on_buffer` | `read_start(start)` | When not null, `start` points to the buffer's time stamp, valid during the callback. AudioTimeStamp's `mFlags` says which of its fields are set. |
-| `read_start` (an `unsafe fn`) | Reads `mFlags` through a raw pointer | The caller promises the flags are initialized, and the pointer is the field's offset in the `repr(C)` struct, aligned for a `u32`. |
-| `read_start` | Reads `mSampleTime` | Read only when `kAudioTimeStampSampleTimeValid` is set, so the field is set, at an offset aligned for an `f64`. Miri runs `a_time_stamp_is_read_only_as_far_as_its_flags_say`. |
-| `on_buffer` | `slice::from_raw_parts(data, byte_size)` | Made only when `data` isn't null and `byte_size` is at most `capacity`. The buffer's data holds `capacity` bytes, the queue filled the first `byte_size`, and they don't change until the buffer is enqueued again, after the slice's last use. A byte size that isn't whole samples is an error. |
-| `on_buffer` | `AudioQueueEnqueueBuffer(queue, buffer, 0, NULL)` | `queue` and `buffer` are the ones the queue passed, and an input queue takes no packet descriptions. A failure is recorded and ends the capture. |
-| `Queue::new_input` | `AudioQueueNewInput(&format, on_buffer, user, NULL, NULL, 0, &queue)` | `format` is a local linear PCM description of one channel of native-endian floats. `on_buffer` has the callback's signature, `user` is the inbox that outlives the queue, a null run loop has the queue call back on its own thread, the flags are 0 as reserved, and the out-pointer is a local. A null queue on success is an error. |
-| `Queue::set_device` | `AudioQueueSetProperty(queue, kAudioQueueProperty_CurrentDevice, &uid, size)` | The queue is live, and the property's value is a `CFStringRef`, passed as a pointer to a local holding it, with its size. The queue retains the string, and the caller's `CfString` outlives the call anyway. |
-| `Queue::add_buffers` | `AudioQueueAllocateBuffer(queue, bytes, &buffer)` | A live queue and a local out-pointer. The queue owns the buffer and frees it when disposed of. A null buffer is an error. |
-| `Queue::add_buffers` | `AudioQueueEnqueueBuffer(queue, buffer, 0, NULL)` | The buffer is the queue's own and not yet enqueued. |
-| `Queue::start` | `AudioQueueStart(queue, NULL)` | A live queue, and a null start time means as soon as possible. |
-| `Drop for Queue` | `AudioQueueDispose(queue, true)` | The queue is live and disposed of once, on the capture thread, which isn't the queue's callback thread. Disposing immediately means no callback runs after it returns, so the inbox can be freed after it. `closing` is set first, so a callback that starts during the disposal returns at once. |
+| `CfString::text` | `CFStringGetMaximumSizeForEncoding(length, UTF8)` | The calculation uses only the length and accesses no memory. On overflow it returns `kCFNotFound`. Conversion to `usize` rejects that value. |
+| `CfString::text` | `CFStringGetCString(string, bytes, size, UTF8)` | The buffer `bytes` has room for `size` bytes (at most 64 KiB). The call writes the string and a terminating NUL within that space or fails. Capta reads up to the first NUL and requires valid UTF-8. |
+| `Drop for CfString` | `CFRelease(string)` | `self` releases its one reference exactly once. |
+| `on_buffer` | `&*user.cast::<Inbox>()` | `user` comes from `Arc::as_ptr` and the inbox outlives queue disposal. The inbox is `Sync`. All references are shared and no code creates a `&mut` reference. |
+| `on_buffer` | `read_filled(buffer)` | The callback returns early for a null buffer. Otherwise the queue supplies one of its own buffers. `AudioQueueAllocateBuffer` sets the capacity and data pointer. The queue sets the byte count when it fills the buffer. These fields stay unchanged until the callback enqueues the buffer again at the end. |
+| `read_filled` (an `unsafe fn`) | Reads `mAudioDataBytesCapacity` through a raw pointer | The caller guarantees initialization. Adding the `offset_of!` field offset in the `repr(C)` struct to the buffer address gives an in-bounds pointer aligned for `u32`. Capta takes no reference to the struct and skips the packet-description fields and `mUserData`. Apple documents the former only for buffers with packet descriptions and reserves the latter for the caller. |
+| `read_filled` | Reads `mAudioData` | The same conditions hold for the data pointer field. The address meets the alignment requirement for a pointer. |
+| `read_filled` | Reads `mAudioDataByteSize` | The same conditions hold for the byte count. |
+| `on_buffer` | `read_start(start)` | A non-null `start` points to the buffer's timestamp and stays valid throughout the callback. The `mFlags` field of `AudioTimeStamp` identifies the initialized fields. |
+| `read_start` (an `unsafe fn`) | Reads `mFlags` through a raw pointer | The caller guarantees the flags are initialized. The field offset in the `repr(C)` struct gives a pointer aligned for `u32`. |
+| `read_start` | Reads `mSampleTime` | Capta reads this field only if `kAudioTimeStampSampleTimeValid` indicates it's initialized. Its offset meets the alignment requirement for `f64`. |
+| `on_buffer` | `slice::from_raw_parts(data, byte_size)` | Capta requires a non-null `data` pointer and a `byte_size` no greater than `capacity`. The buffer holds `capacity` bytes. The queue has filled the first `byte_size` bytes and leaves them unchanged until the callback enqueues the buffer after the slice's last use. Capta rejects partial samples. |
+| `on_buffer` | `AudioQueueEnqueueBuffer(queue, buffer, 0, NULL)` | The queue supplied both `queue` and `buffer`. An input queue takes no packet descriptions. Capta records any failure and ends the capture. |
+| `Queue::new_input` | `AudioQueueNewInput(&format, on_buffer, user, NULL, NULL, 0, &queue)` | The local `format` describes linear PCM with one channel of native-endian floats. `on_buffer` matches the callback signature and `user` points to the inbox that outlives the queue. A null run loop selects the queue's own thread. The reserved flags are 0. The call writes to a local variable. A null queue is an error even if the call reports success. |
+| `Queue::set_device` | `AudioQueueSetProperty(queue, kAudioQueueProperty_CurrentDevice, &uid, size)` | The queue is live. Capta passes the address and size of a local `CFStringRef` for the property value. The queue retains the string and the caller's `CfString` outlives the call. |
+| `Queue::add_buffers` | `AudioQueueAllocateBuffer(queue, bytes, &buffer)` | The queue is live and the call writes to a local variable. The queue owns the buffer and frees it on disposal. A null buffer is an error. |
+| `Queue::add_buffers` | `AudioQueueEnqueueBuffer(queue, buffer, 0, NULL)` | The queue owns the buffer and hasn't enqueued it yet. |
+| `Queue::start` | `AudioQueueStart(queue, NULL)` | The queue is live. A null start time means to start as soon as possible. |
+| `Drop for Queue` | `AudioQueueDispose(queue, true)` | The capture thread disposes of the live queue exactly once. The callback runs on a different thread. Capta sets `closing` first so a callback that starts during disposal returns immediately. Immediate disposal guarantees that no callback runs after the call returns, so it's safe to free the inbox then. |
 
-The three `unsafe extern "C"` blocks declare the CoreFoundation, CoreAudio and AudioToolbox
-functions, linked as the system frameworks they are.
+The three `unsafe extern "C"` blocks declare functions from CoreFoundation, CoreAudio, and
+AudioToolbox. Capta links all three as system frameworks.
 
-The tests have nine more blocks, in `a_filled_buffer_is_read_without_its_unset_fields` and
-`a_time_stamp_is_read_only_as_far_as_its_flags_say`. Each writes one field of a
-`MaybeUninit` structure through a pointer formed the way `read_filled` and `read_start` form
-theirs, or calls one of the two on a structure whose promised fields it wrote.
+On macOS, Miri runs two tests that contain nine more blocks.
+`a_filled_buffer_is_read_without_its_unset_fields` initializes only the three fields Capta
+reads. `a_time_stamp_is_read_only_as_far_as_its_flags_say` checks the timestamp flags.
+Both use `MaybeUninit` structures. Each block either writes one field through a pointer
+computed as in `read_filled` or `read_start`, or calls one of those functions after
+initializing the required fields.
 
 ## What the code relies on that a test can't show
 
-The SDKs' calling conventions, layouts and constants are copied from the headers, and the
-layout tests and the recordings in CI exercise them on the real systems. One promise comes
-from Apple's documentation alone, that a disposed queue calls back no more once
-`AudioQueueDispose` returns, when it's called from outside a callback, as AudioQueue.h says.
+The layout tests and CI recordings exercise the calling conventions, layouts, and constants
+from the SDK headers on the target systems. One guarantee comes from AudioQueue.h alone.
+If you call `AudioQueueDispose` outside a callback, no callbacks run after it returns.

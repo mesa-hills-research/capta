@@ -39,12 +39,13 @@ jobs:
       - name: Clippy
         run: cargo clippy --all-targets -- -D warnings
 
-      # No audio device yet, so this also covers listing and opening without one.
+      # This step runs before loopback setup so it also covers listing and opening on
+      # runners without an audio device.
       - name: Test
         run: cargo test
 
-      # Core Audio's buffers and time stamps are read field by field, which Miri checks
-      # against structures whose other fields were never written.
+      # Miri checks that Capta reads Core Audio buffers and timestamps field by field.
+      # The tests leave the other fields uninitialized.
       - name: Read Core Audio's structures under Miri
         if: runner.os == 'macOS'
         run: |
@@ -93,7 +94,7 @@ jobs:
           pactl set-default-source mic
           pactl list short sources
 
-      # BlackHole 0.7.1, checked against its SHA-256 and its signer before it's installed.
+      # Check the SHA-256 and signer of BlackHole 0.7.1 before installing it.
       - name: Add a loopback microphone (macOS)
         if: runner.os == 'macOS'
         timeout-minutes: 8
@@ -153,8 +154,8 @@ jobs:
           sqlite3 "$DB" "INSERT OR IGNORE INTO access VALUES ('kTCCServiceMicrophone','/usr/local/opt/runner/provisioner/provisioner',1,2,4,1,NULL,NULL,0,'UNUSED',NULL,0,1687786159,NULL,NULL,'UNUSED',1687786159);" \
             || sqlite3 "$DB" "INSERT OR IGNORE INTO access VALUES ('kTCCServiceMicrophone','/usr/local/opt/runner/provisioner/provisioner',1,2,4,1,NULL,NULL,0,'UNUSED',NULL,0,1687786159);"
 
-      # VB-CABLE driver pack 45, checked against its SHA-256 and its files' signers before
-      # anything in it runs.
+      # Check the SHA-256 of VB-CABLE driver pack 45 and the signers of its files before
+      # running anything from it.
       - name: Add a loopback microphone (Windows)
         if: runner.os == 'Windows'
         timeout-minutes: 8

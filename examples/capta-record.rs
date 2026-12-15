@@ -1,4 +1,4 @@
-//! Records the microphone into a WAV file, or lists the input devices.
+//! Records audio from a microphone to a WAV file or lists the input devices.
 //!
 //! ```text
 //! cargo run --example capta-record -- out.wav [SECONDS] [RATE] [DEVICE]

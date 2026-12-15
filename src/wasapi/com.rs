@@ -1,11 +1,12 @@
-//! The parts of COM, the Windows audio APIs and Win32 that Capta calls, declared by hand from
-//! the Windows SDK headers, with safe wrappers around them.
+//! Safe wrappers for the parts of COM, the Windows audio APIs, and Win32 that Capta uses.
+//! The declarations come from the Windows SDK headers and are written by hand.
 //!
-//! Each wrapper of an interface owns one reference to its object and releases it when dropped.
-//! Wrappers borrow the [`Apartment`] they were made in, so the compiler keeps every one of them
-//! from outliving the thread's membership of COM's multithreaded apartment. None of them is
-//! `Send`, so each stays on the thread that made it. Every `unsafe` block is listed and argued
-//! in docs/why-this-is-safe.md.
+//! Each interface wrapper owns one reference to its object and releases it on drop. Wrappers
+//! borrow the [`Apartment`] in which they were created, so the compiler ensures they drop
+//! before the thread leaves COM's multithreaded apartment. The wrappers aren't `Send` and
+//! must stay on the thread that created them.
+//!
+//! See docs/why-this-is-safe.md for the safety argument for each `unsafe` block.
 
 use std::ffi::c_void;
 use std::io;
@@ -46,14 +47,14 @@ const AUDCLNT_S_BUFFER_EMPTY: Hresult = Hresult::from_bits(0x0889_0001);
 /// `AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM` and `AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY`. The
 /// engine converts the device's format and rate to the client's.
 const STREAM_FLAGS: u32 = 0x8000_0000 | 0x0800_0000;
-/// `AUDCLNT_STREAMFLAGS_EVENTCALLBACK`, which Capta doesn't use.
+/// The `AUDCLNT_STREAMFLAGS_EVENTCALLBACK` flag. Capta leaves it unset.
 #[cfg(test)]
 const EVENT_CALLBACK: u32 = 0x0004_0000;
-/// The engine buffer Capta asks for, 2 s in 100 ns units.
+/// The requested engine buffer duration of 2 s in units of 100 ns.
 const ENGINE_BUFFER: i64 = 20_000_000;
-/// `AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY`, audio was lost before this packet.
+/// `AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY` indicates lost audio before this packet.
 pub(crate) const DATA_DISCONTINUITY: u32 = 1;
-/// `AUDCLNT_BUFFERFLAGS_SILENT`, the packet is silence whatever its bytes hold.
+/// `AUDCLNT_BUFFERFLAGS_SILENT` marks silence regardless of the packet contents.
 pub(crate) const SILENT: u32 = 2;
 
 const COINIT_MULTITHREADED: u32 = 0;
@@ -68,8 +69,7 @@ const WAVE_FORMAT_IEEE_FLOAT: u16 = 3;
 const WAIT_OBJECT_0: u32 = 0;
 const WAIT_TIMEOUT: u32 = 0x102;
 const INFINITE: u32 = u32::MAX;
-/// The longest string read from the system, in UTF-16 units. Endpoint ids and names are far
-/// shorter.
+/// The maximum number of UTF-16 code units to read, including the null terminator.
 const MAX_UNITS: usize = 32 * 1024;
 
 #[repr(C)]
@@ -103,19 +103,20 @@ struct PropertyKey {
     pid: u32,
 }
 
-/// `PKEY_Device_FriendlyName`, such as "Microphone (Fixture Audio)".
+/// The `PKEY_Device_FriendlyName` property (for example "Microphone (Fixture Audio)").
 static PKEY_DEVICE_FRIENDLY_NAME: PropertyKey = PropertyKey {
     fmtid: Guid::from_u128(0xa45c254e_df1c_4efd_8020_67d146a850e0),
     pid: 14,
 };
-/// `PKEY_Device_DeviceDesc`, such as "Microphone".
+/// The `PKEY_Device_DeviceDesc` property (for example "Microphone").
 static PKEY_DEVICE_DESC: PropertyKey = PropertyKey {
     fmtid: Guid::from_u128(0xa45c254e_df1c_4efd_8020_67d146a850e0),
     pid: 2,
 };
 
-/// `PROPVARIANT`, of which Capta reads only the type and a string pointer. The union is as large
-/// and as aligned as the header's, 24 bytes in all on 64-bit Windows and 16 on 32-bit.
+/// The Windows `PROPVARIANT` structure. Capta reads only the type and a string pointer. The
+/// union matches the size and alignment in the header. The whole structure occupies 24 bytes
+/// on 64-bit Windows and 16 bytes on 32-bit Windows.
 #[repr(C)]
 struct PropVariant {
     vt: u16,
@@ -131,7 +132,7 @@ union PropValue {
     blob: [usize; 2],
 }
 
-/// `WAVEFORMATEX`, packed as in mmreg.h.
+/// The packed `WAVEFORMATEX` structure from mmreg.h.
 #[repr(C, packed(1))]
 #[derive(Clone, Copy)]
 pub(crate) struct WaveFormatEx {
@@ -144,9 +145,9 @@ pub(crate) struct WaveFormatEx {
     size: u16,
 }
 
-/// How Capta initializes an audio client, in one place, so every attempt opens the same mode.
-/// A shared-mode stream that the client polls, rather than one the engine drives with an event,
-/// gets an engine buffer of the length asked for, and the periodicity must be 0.
+/// Common settings for every attempt to initialize an audio client. Polling a shared-mode
+/// stream instead of using events gives the client the requested engine buffer duration.
+/// The periodicity must be 0 in this mode.
 #[derive(Clone, Copy)]
 pub(crate) struct SharedCapture {
     format: WaveFormatEx,
@@ -156,7 +157,7 @@ pub(crate) struct SharedCapture {
 }
 
 impl SharedCapture {
-    /// One channel of 32-bit floats at `rate`, in a 2 s engine buffer.
+    /// Requests mono 32-bit floats at `rate` with a 2 s engine buffer.
     pub(crate) fn mono_f32(rate: u32) -> SharedCapture {
         SharedCapture {
             format: WaveFormatEx::mono_f32(rate),
@@ -168,7 +169,7 @@ impl SharedCapture {
 }
 
 impl WaveFormatEx {
-    /// One channel of 32-bit floats at `rate`.
+    /// Describes one channel of 32-bit floats at `rate`.
     fn mono_f32(rate: u32) -> WaveFormatEx {
         WaveFormatEx {
             format_tag: WAVE_FORMAT_IEEE_FLOAT,
@@ -191,9 +192,9 @@ struct UnknownVtbl {
     release: unsafe extern "system" fn(*mut c_void) -> u32,
 }
 
-/// A vtable, which begins with IUnknown's three methods. Each struct below lists its interface's
-/// methods in the header's order up to the last one Capta calls. Methods it doesn't call are
-/// `usize`, the size of a function pointer.
+/// A COM vtable starts with the three IUnknown methods. Each struct below lists the methods
+/// in header order through the last one Capta calls. A `usize` occupies each unused slot
+/// because it has the same size as a function pointer.
 trait Vtable {
     fn unknown(&self) -> &UnknownVtbl;
 }
@@ -300,9 +301,9 @@ vtables!(
     CaptureClientVtbl
 );
 
-// The DLLs are named in full and bound by the linker itself (raw-dylib), so building needs no
-// import library, on the GNU and MSVC targets alike. 32-bit x86 imports them by their plain
-// names, as the DLLs export them.
+// The linker binds the DLLs directly by their full names (`raw-dylib`). Neither GNU nor
+// MSVC targets need an import library. On 32-bit x86 the imports use the plain names
+// exported by the DLLs.
 #[cfg_attr(
     target_arch = "x86",
     link(
@@ -354,15 +355,15 @@ unsafe extern "system" {
     fn WaitForSingleObject(handle: *mut c_void, milliseconds: u32) -> u32;
 }
 
-/// This thread's membership of COM's multithreaded apartment, which it leaves when dropped.
+/// This thread's membership in COM's multithreaded apartment. Dropping it ends the membership.
 pub(crate) struct Apartment {
     _this_thread: PhantomData<*mut ()>,
 }
 
 impl Apartment {
     pub(crate) fn enter() -> Result<Apartment, Hresult> {
-        // SAFETY: CoInitializeEx takes a reserved null pointer and a plain flag. Any thread may
-        // call it, and a success, S_OK or S_FALSE, is balanced by CoUninitialize when dropped.
+        // SAFETY: Any thread may call CoInitializeEx with a reserved null pointer and a flag.
+        // On success (S_OK or S_FALSE), drop calls CoUninitialize to balance it.
         let code = unsafe { CoInitializeEx(ptr::null_mut(), COINIT_MULTITHREADED) };
         Hresult(code).ok()?;
         Ok(Apartment {
@@ -372,8 +373,8 @@ impl Apartment {
 
     pub(crate) fn enumerator(&self) -> Result<Enumerator<'_>, Hresult> {
         let mut object = ptr::null_mut();
-        // SAFETY: the class and interface ids are statics, `object` is a valid place for the
-        // result, and this thread is in an apartment while `self` lives.
+        // SAFETY: The class and interface ids are statics. `object` can hold the result.
+        // This thread stays in the apartment while `self` lives.
         let code = unsafe {
             CoCreateInstance(
                 &CLSID_MM_DEVICE_ENUMERATOR,
@@ -384,22 +385,22 @@ impl Apartment {
             )
         };
         Hresult(code).ok()?;
-        // SAFETY: on success CoCreateInstance left an IMMDeviceEnumerator pointer there, with a
-        // reference for the caller.
+        // SAFETY: CoCreateInstance succeeded and returned an IMMDeviceEnumerator pointer
+        // with one reference for the caller.
         unsafe { Object::from_raw(object) }.map(Enumerator)
     }
 }
 
 impl Drop for Apartment {
     fn drop(&mut self) {
-        // SAFETY: balances the successful CoInitializeEx of `enter`, on the same thread since an
-        // apartment isn't `Send`. Every interface pointer borrows the apartment, so all were
-        // released before this.
+        // SAFETY: This balances the successful CoInitializeEx in `enter` on the same thread
+        // because `Apartment` isn't `Send`. Every interface wrapper borrows the apartment,
+        // so all interface pointers have already been released.
         unsafe { CoUninitialize() };
     }
 }
 
-/// A reference to a COM object whose vtable is `V`, released when dropped.
+/// A reference to a COM object with vtable `V`. Dropping the wrapper releases the reference.
 struct Object<'a, V: Vtable> {
     this: NonNull<c_void>,
     vtbl: NonNull<V>,
@@ -407,16 +408,17 @@ struct Object<'a, V: Vtable> {
 }
 
 impl<V: Vtable> Object<'_, V> {
-    /// Takes over the reference that `this` carries.
+    /// Takes ownership of the reference passed in `this`.
     ///
     /// # Safety
     ///
-    /// `this` is null, or points to a live COM object of the interface `V` describes, with one
-    /// reference the caller hands over, made on this thread while its apartment is entered.
+    /// `this` must be null or point to a live COM object implementing the interface described
+    /// by `V`. For a non-null pointer the caller transfers one reference acquired on this
+    /// thread while it was in the apartment.
     unsafe fn from_raw(this: *mut c_void) -> Result<Self, Hresult> {
         let this = NonNull::new(this).ok_or(E_POINTER)?;
-        // SAFETY: by the contract `this` points to a COM object, which begins with a pointer to
-        // its vtable, aligned and readable as every COM object's is.
+        // SAFETY: The caller guarantees that a non-null `this` points to a COM object. Its
+        // first field is an aligned, readable pointer to the vtable.
         let vtbl = unsafe { this.cast::<*mut V>().read() };
         Ok(Object {
             this,
@@ -426,9 +428,9 @@ impl<V: Vtable> Object<'_, V> {
     }
 
     fn vtbl(&self) -> &V {
-        // SAFETY: a COM object's vtable stays valid and unchanged while the object lives, and
-        // this wrapper holds a reference to the object until it's dropped. `V` lists a prefix of
-        // the interface's methods, so the real vtable is at least as long.
+        // SAFETY: This wrapper keeps the object alive until drop. Its vtable stays valid and
+        // unchanged for that lifetime. `V` lists a prefix of the interface's methods, so the
+        // real vtable is at least as long.
         unsafe { self.vtbl.as_ref() }
     }
 
@@ -440,7 +442,7 @@ impl<V: Vtable> Object<'_, V> {
 impl<V: Vtable> Drop for Object<'_, V> {
     fn drop(&mut self) {
         let release = self.vtbl().unknown().release;
-        // SAFETY: this wrapper owns one reference to the object and gives it back once, here.
+        // SAFETY: This wrapper releases its one reference to the object exactly once.
         unsafe { release(self.this()) };
     }
 }
@@ -448,12 +450,12 @@ impl<V: Vtable> Drop for Object<'_, V> {
 pub(crate) struct Enumerator<'a>(Object<'a, EnumeratorVtbl>);
 
 impl<'a> Enumerator<'a> {
-    /// The default capture endpoint for the console role, or none when the system has none.
+    /// Returns the default capture endpoint for the console role or `None` if there isn't one.
     pub(crate) fn default_capture(&self) -> Result<Option<Endpoint<'a>>, Hresult> {
         let get = self.0.vtbl().get_default_audio_endpoint;
         let mut device = ptr::null_mut();
-        // SAFETY: `this` is a live IMMDeviceEnumerator, the flow and role are valid values, and
-        // `device` is a valid place for the result.
+        // SAFETY: `this` is a live IMMDeviceEnumerator. The flow and role are valid and
+        // `device` can hold the result.
         let code = Hresult(unsafe { get(self.0.this(), E_CAPTURE, E_CONSOLE, &mut device) });
         if code == E_NOTFOUND {
             return Ok(None);
@@ -464,7 +466,7 @@ impl<'a> Enumerator<'a> {
         unsafe { Object::from_raw(device) }.map(|device| Some(Endpoint(device)))
     }
 
-    /// The capture endpoints that are present and enabled.
+    /// Returns the capture endpoints that are present and enabled.
     pub(crate) fn active_captures(&self) -> Result<Captures<'a>, Hresult> {
         let enumerate = self.0.vtbl().enum_audio_endpoints;
         let mut collection = ptr::null_mut();
@@ -484,53 +486,53 @@ impl<'a> Enumerator<'a> {
     }
 }
 
-/// A list of endpoints, read one at a time.
+/// A list of endpoints. Capta reads one endpoint at a time.
 pub(crate) struct Captures<'a>(Object<'a, CollectionVtbl>);
 
 impl<'a> Captures<'a> {
-    /// How many endpoints the list says it has, which the caller bounds.
+    /// Returns the reported endpoint count. The caller checks it against the limit.
     pub(crate) fn count(&self) -> Result<u32, Hresult> {
         let get_count = self.0.vtbl().get_count;
         let mut count = 0;
-        // SAFETY: `this` is a live IMMDeviceCollection and `count` a valid place for the count.
+        // SAFETY: `this` is a live IMMDeviceCollection and `count` can hold the result.
         Hresult(unsafe { get_count(self.0.this(), &mut count) }).ok()?;
         Ok(count)
     }
 
-    /// The endpoint at `index`, which must be below the count.
+    /// Returns the endpoint at `index`. The index must be less than the endpoint count.
     pub(crate) fn get(&self, index: u32) -> Result<Endpoint<'a>, Hresult> {
         let item = self.0.vtbl().item;
         let mut device = ptr::null_mut();
-        // SAFETY: `this` is a live IMMDeviceCollection and `device` a valid place for the
-        // result. An index past the end is an error the call returns, not undefined behaviour.
+        // SAFETY: `this` is a live IMMDeviceCollection and `device` can hold the result.
+        // An out-of-range index returns an error rather than causing undefined behaviour.
         Hresult(unsafe { item(self.0.this(), index, &mut device) }).ok()?;
         // SAFETY: on success Item left an IMMDevice pointer with a reference for the caller.
         unsafe { Object::from_raw(device) }.map(Endpoint)
     }
 }
 
-/// An audio endpoint, a device as Windows lists it.
+/// An audio endpoint in the Windows device list.
 pub(crate) struct Endpoint<'a>(Object<'a, DeviceVtbl>);
 
 impl<'a> Endpoint<'a> {
-    /// The endpoint's id, or none when it isn't valid UTF-16.
+    /// Returns the endpoint id or `None` for invalid UTF-16.
     pub(crate) fn id(&self) -> Result<Option<String>, Hresult> {
         let get_id = self.0.vtbl().get_id;
         let mut text = ptr::null_mut();
-        // SAFETY: `this` is a live IMMDevice and `text` a valid place for the string pointer.
+        // SAFETY: `this` is a live IMMDevice and `text` can hold the string pointer.
         Hresult(unsafe { get_id(self.0.this(), &mut text) }).ok()?;
         let text = TaskMemory(NonNull::new(text.cast()).ok_or(E_POINTER)?);
-        // SAFETY: on success GetId left a null-terminated string that the caller frees with
-        // CoTaskMemFree, which `text` does once the string has been read.
+        // SAFETY: GetId returned a null-terminated string that the caller must free with
+        // CoTaskMemFree. Dropping `text` frees it after the read.
         Ok(unsafe { read_wide(text.0.cast()) })
     }
 
-    /// The endpoint's friendly name, else its description.
+    /// Returns the endpoint's friendly name or falls back to its description.
     pub(crate) fn name(&self) -> Result<Option<String>, Hresult> {
         let open = self.0.vtbl().open_property_store;
         let mut store = ptr::null_mut();
-        // SAFETY: `this` is a live IMMDevice, STGM_READ a valid mode and `store` a valid place
-        // for the result.
+        // SAFETY: `this` is a live IMMDevice. STGM_READ is a valid mode and `store` can hold
+        // the result.
         Hresult(unsafe { open(self.0.this(), STGM_READ, &mut store) }).ok()?;
         // SAFETY: on success OpenPropertyStore left an IPropertyStore pointer with a reference
         // for the caller.
@@ -543,13 +545,12 @@ impl<'a> Endpoint<'a> {
         Ok(None)
     }
 
-    /// A new, uninitialized audio client of the endpoint.
+    /// Creates an uninitialized audio client for the endpoint.
     pub(crate) fn activate_client(&self) -> Result<AudioClient<'a>, Hresult> {
         let activate = self.0.vtbl().activate;
         let mut client = ptr::null_mut();
-        // SAFETY: `this` is a live IMMDevice, the interface id a static, the activation
-        // parameters null as allowed for IAudioClient, and `client` a valid place for the
-        // result.
+        // SAFETY: `this` is a live IMMDevice and the interface id is a static. IAudioClient
+        // accepts null activation parameters. `client` can hold the result.
         let code = unsafe {
             activate(
                 self.0.this(),
@@ -566,15 +567,15 @@ impl<'a> Endpoint<'a> {
     }
 }
 
-/// Reads a string property, or none when the store has no string under `key`.
+/// Reads a string property. Returns `None` if the store has no string under `key`.
 fn text_property(
     store: &Object<'_, PropertyStoreVtbl>,
     key: &PropertyKey,
 ) -> Result<Option<String>, Hresult> {
     let get_value = store.vtbl().get_value;
     let mut value = PropVariant::empty();
-    // SAFETY: `this` is a live IPropertyStore, `key` a valid key, and `value` an empty
-    // PROPVARIANT for the store to fill. `value` clears whatever it holds when dropped.
+    // SAFETY: `this` is a live IPropertyStore and `key` is valid. The store fills an empty
+    // PROPVARIANT. Dropping `value` clears its contents.
     Hresult(unsafe { get_value(store.this(), key, &mut value) }).ok()?;
     Ok(value.text())
 }
@@ -588,40 +589,40 @@ impl PropVariant {
         }
     }
 
-    /// The string the value holds, when its type is a wide string.
+    /// Returns the string if the value holds a wide string.
     fn text(&self) -> Option<String> {
         if self.vt != VT_LPWSTR {
             return None;
         }
         // SAFETY: a PROPVARIANT of type VT_LPWSTR holds its string's pointer in this field.
         let text = NonNull::new(unsafe { self.value.text })?;
-        // SAFETY: the pointer is a null-terminated string the PROPVARIANT owns until it's
-        // cleared, which happens only when `self` is dropped.
+        // SAFETY: The PROPVARIANT owns this null-terminated string until `self` drops and
+        // clears the value.
         unsafe { read_wide(text) }
     }
 }
 
 impl Drop for PropVariant {
     fn drop(&mut self) {
-        // SAFETY: `self` is a PROPVARIANT that is empty or was filled by the system, and
-        // PropVariantClear frees what it holds and leaves it empty.
+        // SAFETY: `self` is an empty PROPVARIANT or one the system filled. PropVariantClear
+        // frees its contents and leaves it empty.
         unsafe { PropVariantClear(self) };
     }
 }
 
-/// Memory the system allocated for the caller, freed with CoTaskMemFree when dropped.
+/// Memory allocated by the system for the caller. Drop frees it with CoTaskMemFree.
 struct TaskMemory(NonNull<c_void>);
 
 impl Drop for TaskMemory {
     fn drop(&mut self) {
-        // SAFETY: the memory came from a call whose contract hands it to the caller to free with
-        // CoTaskMemFree, and this wrapper frees it once.
+        // SAFETY: The allocating call requires the caller to free the memory with
+        // CoTaskMemFree. This wrapper frees it once.
         unsafe { CoTaskMemFree(self.0.as_ptr()) };
     }
 }
 
-/// Reads a null-terminated UTF-16 string of at most [`MAX_UNITS`] units. Returns none for a
-/// longer string or one that isn't valid UTF-16.
+/// Reads up to [`MAX_UNITS`] UTF-16 code units including the null terminator. Returns `None`
+/// if the string is longer or contains invalid UTF-16.
 ///
 /// # Safety
 ///
@@ -630,8 +631,8 @@ unsafe fn read_wide(text: NonNull<u16>) -> Option<String> {
     let mut units = Vec::new();
     for index in 0..MAX_UNITS {
         let unit = text.as_ptr().wrapping_add(index);
-        // SAFETY: by the contract the string is readable up to its terminator, and this loop
-        // stops there, so `unit` lies within it.
+        // SAFETY: The caller guarantees the string is readable through the terminator. The
+        // loop stops there, so `unit` stays within the string.
         let unit = unsafe { unit.read_unaligned() };
         if unit == 0 {
             return String::from_utf16(&units).ok();
@@ -647,10 +648,10 @@ impl<'a> AudioClient<'a> {
     /// Opens the stream that `capture` describes.
     pub(crate) fn initialize(&self, capture: &SharedCapture) -> Result<(), Hresult> {
         let initialize = self.0.vtbl().initialize;
-        // SAFETY: `this` is a live IAudioClient, the format a valid WAVEFORMATEX that lives in
-        // `capture` during the call, the mode, flags, buffer and periodicity a combination that
-        // Initialize documents for shared mode without events, and the session null for the
-        // default one.
+        // SAFETY: `this` is a live IAudioClient. The WAVEFORMATEX in `capture` stays valid
+        // throughout the call. The mode, flags, buffer, and periodicity match the documented
+        // requirements of Initialize for shared mode without events. A null session selects
+        // the default.
         let code = unsafe {
             initialize(
                 self.0.this(),
@@ -665,27 +666,27 @@ impl<'a> AudioClient<'a> {
         Hresult(code).ok()
     }
 
-    /// The rate of the engine's own format for the endpoint.
+    /// Returns the sample rate of the engine's mix format for the endpoint.
     pub(crate) fn mix_rate(&self) -> Result<u32, Hresult> {
         let get_mix_format = self.0.vtbl().get_mix_format;
         let mut format = ptr::null_mut();
-        // SAFETY: `this` is a live IAudioClient and `format` a valid place for the pointer.
+        // SAFETY: `this` is a live IAudioClient and `format` can hold the pointer.
         Hresult(unsafe { get_mix_format(self.0.this(), &mut format) }).ok()?;
         let format = NonNull::new(format).ok_or(E_POINTER)?;
         let memory = TaskMemory(format.cast());
-        // SAFETY: on success GetMixFormat left a WAVEFORMATEX or a larger structure that begins
-        // with one, which the caller frees with CoTaskMemFree, as `memory` does after this read.
-        // The struct is packed, so any address is aligned for it.
+        // SAFETY: GetMixFormat returned a WAVEFORMATEX or a larger structure starting with
+        // one. The struct is packed, so any address meets its alignment requirement. After
+        // the read, `memory` frees the allocation with CoTaskMemFree as required.
         let rate = unsafe { format.read() }.samples_per_sec;
         drop(memory);
         Ok(rate)
     }
 
-    /// The engine buffer's size in frames, which the caller bounds.
+    /// Returns the engine buffer size in frames. The caller checks the size against the limit.
     pub(crate) fn buffer_frames(&self) -> Result<u32, Hresult> {
         let get_buffer_size = self.0.vtbl().get_buffer_size;
         let mut frames = 0;
-        // SAFETY: `this` is a live, initialized IAudioClient and `frames` a valid place.
+        // SAFETY: `this` is a live, initialized IAudioClient and `frames` can hold the count.
         Hresult(unsafe { get_buffer_size(self.0.this(), &mut frames) }).ok()?;
         Ok(frames)
     }
@@ -693,8 +694,8 @@ impl<'a> AudioClient<'a> {
     pub(crate) fn capture_client(&self) -> Result<CaptureClient<'a>, Hresult> {
         let get_service = self.0.vtbl().get_service;
         let mut capture = ptr::null_mut();
-        // SAFETY: `this` is a live, initialized IAudioClient, the interface id a static, and
-        // `capture` a valid place for the result.
+        // SAFETY: `this` is a live, initialized IAudioClient. The interface id is a static and
+        // `capture` can hold the result.
         let code = unsafe { get_service(self.0.this(), &IID_IAUDIO_CAPTURE_CLIENT, &mut capture) };
         Hresult(code).ok()?;
         // SAFETY: on success GetService left an IAudioCaptureClient pointer with a reference for
@@ -717,28 +718,29 @@ impl<'a> AudioClient<'a> {
 
 pub(crate) struct CaptureClient<'a>(Object<'a, CaptureClientVtbl>);
 
-/// A packet of captured audio, valid until it's released.
+/// A packet of captured audio. It stays valid until release.
 pub(crate) struct Packet<'p> {
     pub flags: u32,
     pub frames: u32,
-    /// The packet's bytes, or none when the engine described more frames than its buffer
-    /// holds or than `limit` bytes, or gave no data.
+    /// The packet data. This is `None` if the engine reports more frames than its buffer
+    /// holds, the packet exceeds `limit` bytes, or the engine supplies no data for a nonempty
+    /// packet.
     pub bytes: Option<&'p [u8]>,
 }
 
 impl CaptureClient<'_> {
-    /// The frames in the next packet, 0 when none is ready.
+    /// Returns the frame count of the next packet or 0 if none is ready.
     pub(crate) fn next_packet_frames(&self) -> Result<u32, Hresult> {
         let get_next_packet_size = self.0.vtbl().get_next_packet_size;
         let mut frames = 0;
-        // SAFETY: `this` is a live IAudioCaptureClient and `frames` a valid place.
+        // SAFETY: `this` is a live IAudioCaptureClient and `frames` can hold the count.
         Hresult(unsafe { get_next_packet_size(self.0.this(), &mut frames) }).ok()?;
         Ok(frames)
     }
 
-    /// Hands the next packet to `read` and releases it after. Returns none when no packet was
-    /// ready. Frames are `frame_bytes` long, the engine's buffer holds `buffer_frames`, and a
-    /// packet may be at most `limit` bytes.
+    /// Passes the next packet to `read` and releases it when `read` returns. Returns `None`
+    /// if no packet is ready. Each frame occupies `frame_bytes` bytes. The engine buffer holds
+    /// `buffer_frames` frames and a packet may contain at most `limit` bytes.
     pub(crate) fn read_packet<R>(
         &self,
         frame_bytes: usize,
@@ -750,8 +752,8 @@ impl CaptureClient<'_> {
         let mut data = ptr::null_mut();
         let mut frames = 0;
         let mut flags = 0;
-        // SAFETY: `this` is a live IAudioCaptureClient, the first three places are valid, and
-        // the two positions are optional and null.
+        // SAFETY: `this` is a live IAudioCaptureClient. The first three output pointers are
+        // valid. Both position pointers are optional and set to null.
         let code = Hresult(unsafe {
             get_buffer(
                 self.0.this(),
@@ -770,10 +772,11 @@ impl CaptureClient<'_> {
         let bytes = match length {
             Some(0) => Some(&[][..]),
             Some(length) if !data.is_null() => {
-                // SAFETY: on success GetBuffer left a pointer to `frames` frames of the
-                // client's format, `length` bytes, which `byte_length` keeps within
-                // `isize::MAX`. The engine keeps them unchanged until ReleaseBuffer, which runs
-                // only after `read` returns, and `read` can't keep the slice past that.
+                // SAFETY: GetBuffer returned a pointer to `frames` frames in the client's
+                // format. They occupy `length` bytes and `byte_length` bounds that size by
+                // `isize::MAX`. The engine keeps the bytes unchanged until ReleaseBuffer.
+                // `read` can't retain the slice and the buffer is released only after it
+                // returns.
                 Some(unsafe { std::slice::from_raw_parts(data.cast_const(), length) })
             }
             _ => None,
@@ -786,28 +789,28 @@ impl CaptureClient<'_> {
         });
         let release_buffer = self.0.vtbl().release_buffer;
         let released = if valid { frames } else { 0 };
-        // SAFETY: `this` is a live IAudioCaptureClient, and `released` is the packet's frames,
-        // or 0 for a packet that couldn't be read.
+        // SAFETY: `this` is a live IAudioCaptureClient. `released` is the packet's frame
+        // count or 0 if the packet couldn't be read.
         Hresult(unsafe { release_buffer(self.0.this(), released) }).ok()?;
         Ok(Some(result))
     }
 }
 
-/// An auto-reset event, closed when dropped. A duplicate refers to the same event, and any
-/// thread may set or wait on it. Only Capta's own threads use it, the audio engine never sees
-/// it.
+/// An auto-reset event. A duplicate handle refers to the same event. Each handle closes
+/// on drop. Any thread can signal the event or wait on it, but only Capta's threads use it.
+/// The audio engine never sees it.
 pub(crate) struct Event(OwnedHandle);
 
 impl Event {
     pub(crate) fn new() -> io::Result<Event> {
-        // SAFETY: null attributes give the default security, the two flags are plain values, and
-        // a null name makes the event unnamed.
+        // SAFETY: Null attributes select the default security. Both flags are plain values.
+        // A null name creates an unnamed event.
         let handle = unsafe { CreateEventW(ptr::null_mut(), 0, 0, ptr::null()) };
         if handle.is_null() {
             return Err(io::Error::last_os_error());
         }
-        // SAFETY: CreateEventW returned a new, open handle that nothing else owns, and an event
-        // needs only CloseHandle to clean up.
+        // SAFETY: CreateEventW returned a new, open handle with no other owner. CloseHandle
+        // is the only cleanup the event needs.
         Ok(Event(unsafe { OwnedHandle::from_raw_handle(handle) }))
     }
 
@@ -895,7 +898,7 @@ mod tests {
             [0, 2, 4, 8, 12, 14, 16]
         );
 
-        // Each method's place in its vtable, in function pointers, as the headers list them.
+        // Check the vtable slots from the headers in units of one function pointer.
         let slot = |offset: usize| offset / size_of::<usize>();
         assert_eq!(
             [
@@ -957,7 +960,7 @@ mod tests {
         let setter = std::thread::spawn(move || other.set().unwrap());
         assert!(event.wait(Duration::from_secs(5)).unwrap());
         setter.join().unwrap();
-        // Auto-reset, so the wake was used up.
+        // The event resets automatically after waking one thread.
         assert!(!event.wait(Duration::from_millis(1)).unwrap());
     }
 

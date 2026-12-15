@@ -1,34 +1,35 @@
 use std::fmt;
 
-/// What went wrong, for callers that act on it or word their own message.
+/// The error category. Use it to handle the error or write your own message.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum ErrorKind {
-    /// There's no microphone, or none of the name asked for.
+    /// No microphone is available or none matches the requested name.
     NoDevice,
-    /// No sound server is running, or PipeWire runs without its PulseAudio service.
+    /// No sound server is running or PipeWire is running without its PulseAudio service.
     NoServer,
     /// Another program has the device.
     Busy,
     /// The sound server or the system refused access to the microphone.
     PermissionDenied,
-    /// The sound server went away or ended the recording, as when the device is unplugged.
+    /// The sound server disconnected or ended the recording. Unplugging the device can
+    /// cause this.
     Disconnected,
     /// The sound server stopped answering or sending audio.
     Stalled,
-    /// Audio was lost because the system didn't keep up, so the recording has a gap. macOS
-    /// and Windows report it.
+    /// The system couldn't keep up and dropped audio. The recording has a gap. macOS and
+    /// Windows report this error.
     Overrun,
-    /// The sound server sent something that can't be read.
+    /// Capta couldn't read a response from the sound server.
     Protocol,
-    /// The options ask for something the system can't do, such as a network sound server.
+    /// The system doesn't support a requested option. One example is a network sound server.
     Unsupported,
-    /// The operating system failed a call.
+    /// An operating system call failed.
     Io,
 }
 
-/// An error from opening or running a capture. It displays as a lowercase phrase, so callers
-/// can put it in a sentence of their own ("Couldn't open the microphone ({error}).").
+/// An error from opening or running a capture. It displays as a lowercase phrase you can
+/// use in a sentence like "Couldn't open the microphone ({error})."
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Error {
     kind: ErrorKind,

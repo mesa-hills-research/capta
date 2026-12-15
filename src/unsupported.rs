@@ -1,4 +1,4 @@
-//! The systems Capta has no backend for, where listing and opening fail as unsupported.
+//! On systems without a backend, both `devices` and `open` return `Unsupported`.
 
 use crate::{Device, Error, ErrorKind, OnAudio, OnError, Opened, Options};
 
@@ -17,5 +17,5 @@ pub(crate) fn open(_: &Options, _: OnAudio, _: OnError) -> Result<Opened, Error>
     Err(unsupported())
 }
 
-/// Never made, since nothing opens.
+/// A placeholder for the stream type. `open` always fails on these systems.
 pub(crate) struct Stream;

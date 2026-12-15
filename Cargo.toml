@@ -11,10 +11,9 @@ readme = "README.md"
 keywords = ["audio", "microphone", "recording", "pipewire", "wasapi"]
 categories = ["multimedia::audio"]
 
-# The crate uses only the standard library, and the system's own libraries on Windows and macOS.
+# Capta uses only the standard library and the system libraries on Windows and macOS.
 
-# An independent encoder and decoder of the PulseAudio protocol, for the tests to check ours
-# against.
+# The tests compare Capta's PulseAudio encoder and decoder with an independent implementation.
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 pulseaudio = "=0.3.2"
 

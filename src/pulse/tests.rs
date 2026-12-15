@@ -1,5 +1,5 @@
-//! The client against a fake server on a socket of its own, which answers with replies
-//! recorded from pipewire-pulse 1.6.2 and sends events as the `pulseaudio` crate encodes them.
+//! Tests the client against a fake server on a dedicated socket. The server replays replies
+//! recorded from pipewire-pulse 1.6.2 and sends events encoded by the `pulseaudio` crate.
 
 use std::io::Cursor;
 use std::os::unix::net::UnixListener;
@@ -30,12 +30,12 @@ const QUICK: Timeouts = Timeouts {
 };
 const LONG: Duration = Duration::from_secs(3);
 
-/// A recorded reply's fields, after its command and sequence number.
+/// Returns the fields after the command and sequence number in a recorded reply.
 fn fields(packet: &[u8]) -> &[u8] {
     &packet[HEADER + 10..]
 }
 
-/// A fake sound server that takes one connection and runs `script` on it.
+/// Starts a fake sound server that accepts one connection and runs `script` on it.
 fn serve(script: impl FnOnce(&mut Peer) + Send + 'static) -> (Server, JoinHandle<()>) {
     static COUNT: AtomicUsize = AtomicUsize::new(0);
     let dir = std::env::temp_dir().join(format!(
@@ -57,7 +57,7 @@ fn serve(script: impl FnOnce(&mut Peer) + Send + 'static) -> (Server, JoinHandle
             }
         };
         std::fs::remove_dir_all(&dir).unwrap();
-        // A client that never connects has failed already, and its test says why.
+        // If the client never connects, the test already reports the failure.
         let Some(socket) = accepted else { return };
         socket.set_nonblocking(false).unwrap();
         socket
@@ -81,7 +81,7 @@ struct Peer {
 }
 
 impl Peer {
-    /// Reads a request, and returns its sequence number and the whole body.
+    /// Reads a request and returns its sequence number and the full body.
     fn expect(&mut self, command: u32) -> (u32, Vec<u8>) {
         let mut header = [0; HEADER];
         self.socket.read_exact(&mut header).unwrap();
@@ -106,7 +106,7 @@ impl Peer {
         assert!(self.try_send(channel, body));
     }
 
-    /// Answers `sequence` with a reply pipewire-pulse sent.
+    /// Replays a recorded reply from pipewire-pulse with sequence number `sequence`.
     fn replay(&mut self, recorded: &[u8], sequence: u32) {
         let mut packet = recorded.to_vec();
         packet[HEADER + 6..HEADER + 10].copy_from_slice(&sequence.to_be_bytes());
@@ -138,7 +138,7 @@ impl Peer {
         self.replay(fixture!("server-info-reply"), sequence);
     }
 
-    /// Answers the requests of `open` as pipewire-pulse did.
+    /// Replays the replies from pipewire-pulse to the requests sent by `open`.
     fn open(&mut self) {
         self.log_in();
         let (sequence, _) = self.expect(command::GET_SOURCE_INFO);
@@ -147,7 +147,6 @@ impl Peer {
         self.replay(fixture!("create-record-stream-reply"), sequence);
     }
 
-    /// Waits for the client to close the connection.
     fn wait_for_close(&mut self) {
         let mut byte = [0];
         while let Ok(1) = self.socket.read(&mut byte) {}
@@ -167,14 +166,13 @@ fn sine(count: usize) -> Vec<f32> {
         .collect()
 }
 
-/// What a capture's callbacks heard.
 struct Heard {
     audio: mpsc::Receiver<Vec<f32>>,
     errors: mpsc::Receiver<Error>,
 }
 
 impl Heard {
-    /// The next `count` samples, whatever the pieces.
+    /// Collects whole pieces until they contain at least `count` samples.
     fn samples(&self, count: usize) -> Vec<f32> {
         let mut samples = Vec::new();
         while samples.len() < count {
@@ -277,7 +275,7 @@ fn ports_are_read_by_the_negotiated_version() {
         w.bytes.extend_from_slice(&0u64.to_be_bytes());
         w.bytes.push(b'V');
         w.bytes.extend_from_slice(&VOLUME_NORM.to_be_bytes());
-        // A state pipewire-pulse sends for a node it's still creating.
+        // The pipewire-pulse server can report this state while creating a node.
         w.u32(-2i32 as u32).u32(0).u32(NO_INDEX);
         w.u32(2);
         for port in ["analog-input-mic", "analog-input-linein"] {
@@ -714,7 +712,7 @@ fn a_pipe_as_cookie_doesnt_hold_up_listing() {
     thread.join().unwrap();
 }
 
-/// Sends audio until the client goes away.
+/// Sends audio until the client disconnects.
 fn stream_until_closed(peer: &mut Peer) {
     peer.open();
     let piece = sine(320);
@@ -971,8 +969,8 @@ fn the_control_channel_is_refused_for_audio() {
     assert_eq!(kind, Some(ErrorKind::Protocol));
 }
 
-/// Sends one sample in a packet with the given offset and flags, and returns what the
-/// capture heard.
+/// Sends a one-sample packet with the given offset and flags. Returns the audio and error
+/// results from the capture.
 fn send_framed(
     offset: u64,
     flags: u32,
